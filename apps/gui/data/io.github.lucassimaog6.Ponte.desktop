@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Ponte
+Comment=Compartilhar e acessar a tela de outros PCs
+Exec=ponte-gui
+Icon=preferences-desktop-remote-desktop
+Categories=Network;RemoteAccess;
+StartupWMClass=io.github.lucassimaog6.Ponte
