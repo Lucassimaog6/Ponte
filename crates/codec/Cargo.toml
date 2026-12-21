@@ -1,0 +1,19 @@
+[package]
+name = "ponte-codec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ponte-protocol.workspace = true
+ponte-capture.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+ffmpeg-next.workspace = true
+
+[dev-dependencies]
+ponte-telemetry.workspace = true

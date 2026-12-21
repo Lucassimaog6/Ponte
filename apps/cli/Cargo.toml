@@ -1,0 +1,35 @@
+[package]
+name = "ponte-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "ponte"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+ponte-telemetry.workspace = true
+ponte-protocol.workspace = true
+ponte-crypto.workspace = true
+ponte-transport.workspace = true
+ponte-capture.workspace = true
+ponte-codec.workspace = true
+ponte-viewer.workspace = true
+ponte-input.workspace = true
+ponte-audio.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+crossbeam-channel.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+ureq = { version = "3", features = ["json"] }
+tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+hex = "0.4"
+thiserror.workspace = true

@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*", "server"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.88"
+
+[workspace.dependencies]
+ponte-protocol = { path = "crates/protocol" }
+ponte-telemetry = { path = "crates/telemetry" }
+ponte-capture = { path = "crates/capture" }
+ponte-codec = { path = "crates/codec" }
+ponte-crypto = { path = "crates/crypto" }
+ponte-transport = { path = "crates/transport" }
+ponte-input = { path = "crates/input" }
+ponte-audio = { path = "crates/audio" }
+ponte-viewer = { path = "apps/viewer" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+postcard = { version = "1", features = ["use-std"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+ed25519-dalek = "2"
+rand = "0.8"
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+tracing = "0.1"
+ffmpeg-next = "9.1"
+ashpd = { version = "0.14", features = ["screencast", "remote_desktop"] }
+pipewire = { version = "0.10", features = ["v0_3_49"] }
+sdl3 = "0.23"
+glow = "0.18"
+snow = "0.10"
+reed-solomon-simd = "3.1"
+socket2 = "0.6"
+crossbeam-channel = "0.5"
+clap = { version = "4", features = ["derive"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

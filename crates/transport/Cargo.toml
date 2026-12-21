@@ -1,0 +1,21 @@
+[package]
+name = "ponte-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ponte-protocol.workspace = true
+ponte-crypto.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+snow.workspace = true
+reed-solomon-simd.workspace = true
+socket2.workspace = true
+serde.workspace = true
+postcard.workspace = true
+rand.workspace = true

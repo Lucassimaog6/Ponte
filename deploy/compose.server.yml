@@ -1,0 +1,38 @@
+# ponte-server + Postgres.
+#
+# O login é sem senha: deixe o servidor só no Tailscale (ou atrás de algo que
+# restrinja o acesso). PONTE_BIND = IP do Tailscale do servidor.
+#
+#   podman build -f server/Dockerfile -t localhost/ponte-server:0.1.1 .   # na raiz do repo
+#   cp deploy/compose.server.yml /srv/ponte/compose.yml && cd /srv/ponte
+#   printf 'POSTGRES_PASSWORD=%s\nPONTE_BIND=100.x.y.z\n' "$(head -c 24 /dev/urandom | base64 | tr -d '/+=')" > .env
+#   chmod 600 .env && docker compose up -d
+services:
+  ponte-server:
+    image: localhost/ponte-server:${PONTE_VERSION:-0.1.1}
+    container_name: ponte-server
+    environment:
+      DATABASE_URL: postgres://ponte:${POSTGRES_PASSWORD:?defina POSTGRES_PASSWORD}@ponte-db/ponte
+      RUST_LOG: warn,ponte_server=info
+    volumes:
+      - ./data:/data   # server.key: perder = refazer `ponte login` em todos os PCs
+    ports:
+      - "${PONTE_BIND:?defina PONTE_BIND (IP do Tailscale)}:8095:8080"
+    depends_on:
+      ponte-db:
+        condition: service_healthy
+    restart: unless-stopped
+  ponte-db:
+    image: docker.io/library/postgres:17
+    container_name: ponte-db
+    environment:
+      POSTGRES_USER: ponte
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ponte
+    volumes:
+      - ./postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ponte"]
+      interval: 5s
+      retries: 10
+    restart: unless-stopped

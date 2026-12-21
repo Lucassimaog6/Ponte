@@ -1,0 +1,15 @@
+# Postgres para desenvolvimento local do ponte-server.
+#   podman compose -f deploy/compose.dev.yml up -d
+services:
+  postgres:
+    image: docker.io/library/postgres:17
+    environment:
+      POSTGRES_USER: ponte
+      POSTGRES_PASSWORD: ponte-dev
+      POSTGRES_DB: ponte
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - ponte-pg:/var/lib/postgresql/data
+volumes:
+  ponte-pg:
