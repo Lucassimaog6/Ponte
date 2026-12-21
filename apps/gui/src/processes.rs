@@ -125,6 +125,8 @@ pub fn host_status(line: &str) -> String {
     }
 }
 
+const ICON: &[u8] = include_bytes!("../data/io.github.lucassimaog6.Ponte.svg");
+
 /// Cria o atalho no menu de aplicativos (~/.local/share/applications).
 pub fn install_desktop_file() -> anyhow::Result<PathBuf> {
     let exe = std::env::current_exe()?;
@@ -134,14 +136,19 @@ pub fn install_desktop_file() -> anyhow::Result<PathBuf> {
         .context("sem HOME")?
         .join("applications");
     std::fs::create_dir_all(&dir)?;
+    // Ícone no tema hicolor (vale para KDE e GNOME).
+    let icons = dir.parent().expect("pasta de dados").join("icons/hicolor/scalable/apps");
+    std::fs::create_dir_all(&icons)?;
+    std::fs::write(icons.join(format!("{}.svg", crate::APP_ID)), ICON)?;
     let path = dir.join(format!("{}.desktop", crate::APP_ID));
     std::fs::write(
         &path,
         format!(
             "[Desktop Entry]\nType=Application\nName=Ponte\nComment=Compartilhar e acessar a tela de outros PCs\n\
-             Exec={}\nIcon=preferences-desktop-remote-desktop\nCategories=Network;RemoteAccess;\n\
+             Exec={}\nIcon={}\nCategories=Network;RemoteAccess;\n\
              StartupWMClass={}\n",
             exe.display(),
+            crate::APP_ID,
             crate::APP_ID
         ),
     )?;

@@ -143,6 +143,12 @@ impl Ui {
             }
         }
         ui.window.present();
+        // Os callbacks só guardam referências fracas; esta, forte, mantém a
+        // interface viva enquanto a janela existir (some quando ela é destruída).
+        let keep = ui.clone();
+        ui.window.connect_destroy(move |_| {
+            let _ = &keep;
+        });
 
         // Presença e pedidos: atualiza periodicamente.
         let weak = Rc::downgrade(&ui);
@@ -219,7 +225,11 @@ impl Ui {
         column.append(&button);
         let clamp = adw::Clamp::builder().maximum_size(420).child(&column).build();
         let page = adw::StatusPage::builder()
-            .icon_name("preferences-desktop-remote-desktop-symbolic")
+            .icon_name(if gtk::IconTheme::for_display(&WidgetExt::display(&self.window)).has_icon(APP_ID) {
+                APP_ID
+            } else {
+                "computer-symbolic"
+            })
             .title("Ponte")
             .description(
                 "Sem senha: o servidor só é acessível pelo Tailscale. A conta é criada no primeiro login.",

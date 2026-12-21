@@ -32,7 +32,7 @@ jobs:
           d=dist/ponte
           mkdir -p $d
           install -m755 target/release/ponte target/release/ponte-gui $d/
-          cp deploy/ponte-host.service apps/gui/data/io.github.lucassimaog6.Ponte.desktop README.md LICENSE $d/
+          cp deploy/ponte-host.service apps/gui/data/io.github.lucassimaog6.Ponte.desktop apps/gui/data/io.github.lucassimaog6.Ponte.svg README.md LICENSE $d/
           echo "$GITHUB_REF_NAME" > $d/VERSION
           tar -C dist -czf ponte-x86_64-linux.tar.gz ponte
           sha256sum ponte-x86_64-linux.tar.gz > ponte-x86_64-linux.tar.gz.sha256
