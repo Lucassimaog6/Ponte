@@ -14,6 +14,16 @@ Baixa o último release (binários compilados no Arch) para `~/.local/bin`, inst
 dependências que faltarem pelo pacman e cria o atalho "Ponte" no menu. **Para atualizar, rode o
 mesmo comando.** Para fixar uma versão: `PONTE_VERSION=v0.2.0 sh install.sh`.
 
+Ou pelo AUR (atualiza junto com o sistema, pelo `paru`/`yay`):
+
+```bash
+paru -S ponte-bin     # binário do último release
+paru -S ponte-git     # compila do main
+```
+
+Os pacotes instalam em `/usr/bin` e trazem o serviço `ponte-host` (systemd `--user`). Os
+PKGBUILDs ficam em `packaging/aur/`.
+
 Compilando do código (precisa do Rust):
 
 ```bash
@@ -255,4 +265,8 @@ sha256) no release, e a imagem `ghcr.io/lucassimaog6/ponte-server:X.Y.Z` (e `:la
 # depois de subir a versão em Cargo.toml e fazer o commit:
 git tag v0.2.0 && git push origin v0.2.0
 ```
+
+Depois do release, para atualizar o `ponte-bin` no AUR, ajuste `pkgver` e `sha256sums` (do
+arquivo `.sha256` do release) em `packaging/aur/ponte-bin/PKGBUILD`, gere o `.SRCINFO` com
+`makepkg --printsrcinfo > .SRCINFO` e envie ao repositório do AUR.
 

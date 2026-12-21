@@ -1,6 +1,6 @@
 # Maintainer: Lucassimaog6 <https://github.com/Lucassimaog6>
 pkgname=ponte-git
-pkgver=0.2.0.r0.g0000000
+pkgver=0.2.0.r2.gc5037f6
 pkgrel=1
 pkgdesc="Streaming de tela de baixa latência entre PCs Linux (Wayland, VAAPI/NVENC, P2P pelo Tailscale) - versão do git"
 arch=('x86_64')
