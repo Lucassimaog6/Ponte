@@ -7,12 +7,19 @@ amigos, presença e autorização de sessões; o vídeo nunca passa por ele.
 ## Instalação (Arch / CachyOS)
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/Lucassimaog6/Ponte/main/install.sh | sh
+```
+
+Baixa o último release (binários compilados no Arch) para `~/.local/bin`, instala as
+dependências que faltarem pelo pacman e cria o atalho "Ponte" no menu. **Para atualizar, rode o
+mesmo comando.** Para fixar uma versão: `PONTE_VERSION=v0.2.0 sh install.sh`.
+
+Compilando do código (precisa do Rust):
+
+```bash
 sudo pacman -S --needed clang pkgconf ffmpeg sdl3 libpipewire opus gtk4 libadwaita && cargo install --locked --git https://github.com/Lucassimaog6/Ponte ponte-cli ponte-gui && ~/.cargo/bin/ponte-gui --install-desktop
 ```
 
-Precisa do Rust (`rustup` ou o pacote `rust`). Instala `ponte` (linha de comando) e `ponte-gui` (a
-janela) em `~/.cargo/bin` e cria o atalho "Ponte" no menu de aplicativos. Para atualizar, rode o
-mesmo comando com `--force`.
 Precisa de Wayland com xdg-desktop-portal (KDE ou GNOME), PipeWire e GPU com VAAPI (AMD/Intel)
 ou NVENC (NVIDIA, driver ≥ 610). Para os controles de Xbox no host, `/dev/uinput` precisa estar
 liberado (o pacote `steam-devices` ou a Steam fazem isso).
@@ -237,4 +244,15 @@ ponte connect pc-da-sala       # pelo nome: o servidor emite o ticket e informa 
 - Para testar a GUI sem abrir janela, dá para usar o backend Broadway do GTK:
   `gtk4-broadwayd :5 --port 8085 & GDK_BACKEND=broadway BROADWAY_DISPLAY=:5 ponte-gui` e abrir
   http://127.0.0.1:8085.
+
+### Releases
+
+Uma tag `vX.Y.Z`, igual à versão em `Cargo.toml`, dispara `.github/workflows/release.yml`. Ele
+compila `ponte` e `ponte-gui` num container Arch e publica `ponte-x86_64-linux.tar.gz` (com
+sha256) no release, e a imagem `ghcr.io/lucassimaog6/ponte-server:X.Y.Z` (e `:latest`).
+
+```bash
+# depois de subir a versão em Cargo.toml e fazer o commit:
+git tag v0.2.0 && git push origin v0.2.0
+```
 

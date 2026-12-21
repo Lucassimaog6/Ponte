@@ -3,13 +3,15 @@
 # O login é sem senha: deixe o servidor só no Tailscale (ou atrás de algo que
 # restrinja o acesso). PONTE_BIND = IP do Tailscale do servidor.
 #
-#   podman build -f server/Dockerfile -t localhost/ponte-server:0.1.1 .   # na raiz do repo
+# A imagem sai a cada release (ghcr.io/lucassimaog6/ponte-server). Atualizar:
+#   docker compose pull && docker compose up -d
+#
 #   cp deploy/compose.server.yml /srv/ponte/compose.yml && cd /srv/ponte
 #   printf 'POSTGRES_PASSWORD=%s\nPONTE_BIND=100.x.y.z\n' "$(head -c 24 /dev/urandom | base64 | tr -d '/+=')" > .env
 #   chmod 600 .env && docker compose up -d
 services:
   ponte-server:
-    image: localhost/ponte-server:${PONTE_VERSION:-0.1.1}
+    image: ghcr.io/lucassimaog6/ponte-server:${PONTE_VERSION:-latest}
     container_name: ponte-server
     environment:
       DATABASE_URL: postgres://ponte:${POSTGRES_PASSWORD:?defina POSTGRES_PASSWORD}@ponte-db/ponte

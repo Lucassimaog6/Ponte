@@ -1,7 +1,7 @@
 # Serviço do host (o antigo "daemon"): fica online no servidor e aceita
 # conexões com ticket. Roda na sessão gráfica do usuário (precisa do portal).
 #
-#   cp deploy/ponte-host.service ~/.config/systemd/user/
+#   cp deploy/ponte-host.service ~/.config/systemd/user/   (instalado com cargo? troque .local/bin por .cargo/bin)
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now ponte-host
 #   journalctl --user -u ponte-host -f
@@ -11,7 +11,7 @@ After=graphical-session.target pipewire.service
 PartOf=graphical-session.target
 
 [Service]
-ExecStart=%h/.cargo/bin/ponte host
+ExecStart=%h/.local/bin/ponte host
 Restart=on-failure
 RestartSec=5
 Environment=RUST_LOG=warn,ponte=info

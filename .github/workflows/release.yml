@@ -1,0 +1,76 @@
+name: release
+# Uma tag vX.Y.Z (igual à versão do Cargo.toml) publica:
+# - ponte-x86_64-linux.tar.gz: ponte + ponte-gui compilados no Arch (CachyOS/Arch);
+# - a imagem ghcr.io/lucassimaog6/ponte-server:X.Y.Z (e :latest).
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  binaries:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Dependências do sistema
+        run: pacman -Syu --noconfirm --needed base-devel git clang pkgconf rustup ffmpeg sdl3 libpipewire opus gtk4 libadwaita
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tag confere com a versão
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
+      - name: Compilar
+        run: cargo build --release --locked -p ponte-cli -p ponte-gui
+      - name: Empacotar
+        run: |
+          d=dist/ponte
+          mkdir -p $d
+          install -m755 target/release/ponte target/release/ponte-gui $d/
+          cp deploy/ponte-host.service README.md LICENSE $d/
+          echo "$GITHUB_REF_NAME" > $d/VERSION
+          tar -C dist -czf ponte-x86_64-linux.tar.gz ponte
+          sha256sum ponte-x86_64-linux.tar.gz > ponte-x86_64-linux.tar.gz.sha256
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ponte-x86_64-linux.tar.gz
+            ponte-x86_64-linux.tar.gz.sha256
+          generate_release_notes: true
+          body: |
+            Instalar ou atualizar (Arch/CachyOS):
+
+            ```bash
+            curl -fsSL https://raw.githubusercontent.com/Lucassimaog6/Ponte/main/install.sh | sh
+            ```
+
+            Servidor: `ghcr.io/lucassimaog6/ponte-server:${{ github.ref_name }}`
+
+  server-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Versão
+        id: v
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: server/Dockerfile
+          push: true
+          tags: |
+            ghcr.io/lucassimaog6/ponte-server:${{ steps.v.outputs.version }}
+            ghcr.io/lucassimaog6/ponte-server:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.licenses=GPL-3.0-or-later
