@@ -45,7 +45,7 @@ tar -xzf "$tmp/ponte.tar.gz" -C "$tmp"
 
 mkdir -p "$bindir"
 install -m755 "$tmp/ponte/ponte" "$tmp/ponte/ponte-gui" "$bindir/"
-"$bindir/ponte-gui" --install-desktop >/dev/null
+RUST_LOG=warn "$bindir/ponte-gui" --install-desktop >/dev/null
 
 # Serviço do host (opcional): atualiza a unidade se já estiver instalada.
 unit="$HOME/.config/systemd/user/ponte-host.service"
