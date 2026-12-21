@@ -1,0 +1,22 @@
+[package]
+name = "ponte-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Conta no ponte-server e a API REST (usado pela CLI e pela GUI)"
+
+[lints]
+workspace = true
+
+[dependencies]
+ponte-protocol.workspace = true
+ponte-crypto.workspace = true
+ponte-telemetry.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+ureq = { version = "3", features = ["json"] }
+hex = "0.4"

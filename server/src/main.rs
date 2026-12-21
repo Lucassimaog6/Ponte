@@ -10,6 +10,7 @@
 mod auth;
 mod devices;
 mod error;
+mod friends;
 mod hub;
 mod sessions;
 
@@ -17,7 +18,7 @@ use std::{net::SocketAddr, path::Path, sync::Arc};
 
 use axum::{
     Json, Router,
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use ponte_crypto::Keypair;
 use ponte_protocol::api::ServerKey;
@@ -51,6 +52,10 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/auth/refresh", post(auth::refresh))
         .route("/v1/devices", get(devices::list).post(devices::register))
         .route("/v1/devices/{id}", delete(devices::remove))
+        .route("/v1/friends", get(friends::list).post(friends::add))
+        .route("/v1/friends/{id}", delete(friends::remove))
+        .route("/v1/friends/{id}/accept", post(friends::accept))
+        .route("/v1/friends/{id}/permissions", put(friends::set_permissions))
         .route("/v1/sessions", post(sessions::create))
         .route("/v1/ws", get(hub::ws))
         .with_state(state)

@@ -5,7 +5,7 @@
 //! dispositivo, não só alguém com o token) e informa seus endereços.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -27,7 +27,7 @@ use ponte_protocol::{
     signaling::{DeviceToServer, Endpoint, ServerToDevice},
 };
 use rand::RngCore;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::{AppState, auth::AuthUser, devices::parse_signature, now};
@@ -41,6 +41,8 @@ pub struct Presence {
 struct Conn {
     id: u64,
     user_id: Uuid,
+    /// Usuários que veem a presença deste PC (o dono e os amigos).
+    audience: HashSet<Uuid>,
     presence: Presence,
     tx: mpsc::UnboundedSender<Outgoing>,
 }
@@ -50,10 +52,15 @@ enum Outgoing {
     Close,
 }
 
+/// Host que deve decidir e o canal da resposta.
+type PendingDecision = (Uuid, oneshot::Sender<bool>);
+
 #[derive(Clone, Default)]
 pub struct Hub {
     conns: Arc<Mutex<HashMap<Uuid, Conn>>>,
     next_id: Arc<AtomicU64>,
+    /// Pedidos de conexão esperando o dono do host decidir: id → (host, resposta).
+    pending: Arc<Mutex<HashMap<Uuid, PendingDecision>>>,
 }
 
 impl Hub {
@@ -73,11 +80,61 @@ impl Hub {
         }
     }
 
-    /// Avisa os outros dispositivos do dono (na Fase 6, também os amigos).
-    fn broadcast_presence(&self, user_id: Uuid, device: Uuid, online: bool, available: bool) {
-        let conns = self.conns.lock().expect("hub");
+    /// Pergunta ao host se aceita a conexão; a resposta chega pelo receptor.
+    pub fn ask(&self, host: Uuid, request_id: Uuid, msg: ServerToDevice) -> Option<oneshot::Receiver<bool>> {
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().expect("hub").insert(request_id, (host, tx));
+        if self.send(host, msg) {
+            Some(rx)
+        } else {
+            self.pending.lock().expect("hub").remove(&request_id);
+            None
+        }
+    }
+
+    pub fn forget(&self, request_id: Uuid) {
+        self.pending.lock().expect("hub").remove(&request_id);
+    }
+
+    fn decide(&self, host: Uuid, request_id: Uuid, accept: bool) {
+        let mut pending = self.pending.lock().expect("hub");
+        // Só o próprio host responde pelos pedidos dele.
+        if pending.get(&request_id).is_some_and(|(h, _)| *h == host)
+            && let Some((_, tx)) = pending.remove(&request_id)
+        {
+            let _ = tx.send(accept);
+        }
+    }
+
+    /// `viewer` (novo amigo de `owner`) passa a ver os PCs online de `owner`.
+    pub fn announce_all_to(&self, owner: Uuid, viewer: Uuid) {
+        let mut conns = self.conns.lock().expect("hub");
+        let mut msgs = Vec::new();
+        for (&id, c) in conns.iter_mut().filter(|(_, c)| c.user_id == owner) {
+            c.audience.insert(viewer);
+            msgs.push(ServerToDevice::Presence {
+                device_id: id,
+                online: true,
+                available: c.presence.available,
+            });
+        }
+        for c in conns.values().filter(|c| c.user_id == viewer) {
+            for m in &msgs {
+                let _ = c.tx.send(Outgoing::Msg(m.clone()));
+            }
+        }
+    }
+
+    /// Avisa quem vê este PC (o dono e os amigos).
+    fn broadcast(
+        conns: &HashMap<Uuid, Conn>,
+        audience: &HashSet<Uuid>,
+        device: Uuid,
+        online: bool,
+        available: bool,
+    ) {
         for (&id, c) in conns.iter() {
-            if id != device && c.user_id == user_id {
+            if id != device && audience.contains(&c.user_id) {
                 let _ = c.tx.send(Outgoing::Msg(ServerToDevice::Presence {
                     device_id: device,
                     online,
@@ -91,48 +148,43 @@ impl Hub {
         &self,
         device: Uuid,
         user_id: Uuid,
+        audience: HashSet<Uuid>,
         presence: Presence,
         tx: mpsc::UnboundedSender<Outgoing>,
     ) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let available = presence.available;
-        let old = self.conns.lock().expect("hub").insert(device, Conn { id, user_id, presence, tx });
+        let mut conns = self.conns.lock().expect("hub");
+        Self::broadcast(&conns, &audience, device, true, available);
+        let old = conns.insert(device, Conn { id, user_id, audience, presence, tx });
         if let Some(old) = old {
             let _ = old.tx.send(Outgoing::Close); // a conexão nova substitui a antiga
         }
-        self.broadcast_presence(user_id, device, true, available);
         id
     }
 
     fn update(&self, device: Uuid, conn_id: u64, presence: Presence) {
-        let user = {
-            let mut conns = self.conns.lock().expect("hub");
-            match conns.get_mut(&device) {
-                Some(c) if c.id == conn_id => {
-                    c.presence = presence.clone();
-                    c.user_id
-                }
-                _ => return,
+        let mut conns = self.conns.lock().expect("hub");
+        let audience = match conns.get_mut(&device) {
+            Some(c) if c.id == conn_id => {
+                c.presence = presence.clone();
+                c.audience.clone()
             }
+            _ => return,
         };
-        self.broadcast_presence(user, device, true, presence.available);
+        Self::broadcast(&conns, &audience, device, true, presence.available);
     }
 
     /// Remove se ainda for esta conexão (não a que a substituiu).
     fn remove(&self, device: Uuid, conn_id: u64) -> bool {
-        let user = {
-            let mut conns = self.conns.lock().expect("hub");
-            match conns.get(&device) {
-                Some(c) if c.id == conn_id => conns.remove(&device).map(|c| c.user_id),
-                _ => None,
-            }
-        };
-        match user {
-            Some(u) => {
-                self.broadcast_presence(u, device, false, false);
+        let mut conns = self.conns.lock().expect("hub");
+        match conns.get(&device) {
+            Some(c) if c.id == conn_id => {
+                let c = conns.remove(&device).expect("acabou de ver");
+                Self::broadcast(&conns, &c.audience, device, false, false);
                 true
             }
-            None => false,
+            _ => false,
         }
     }
 }
@@ -195,7 +247,8 @@ async fn run(state: AppState, user: AuthUser, mut socket: WebSocket) -> anyhow::
     }
 
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let conn_id = state.hub.insert(device_id, user.id, Presence { endpoints, available }, tx);
+    let audience = crate::friends::audience(&state, user.id).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+    let conn_id = state.hub.insert(device_id, user.id, audience, Presence { endpoints, available }, tx);
     touch(&state, device_id).await;
     tracing::info!(user = user.username, %device_id, "dispositivo online");
     send(&mut socket, &ServerToDevice::Welcome { device_id, username: user.username.clone() }).await?;
@@ -239,6 +292,9 @@ async fn serve(
                             state.hub.update(device_id, conn_id, Presence { endpoints, available });
                         }
                         Ok(DeviceToServer::Heartbeat) => touch(state, device_id).await,
+                        Ok(DeviceToServer::ConnectDecision { request_id, accept }) => {
+                            state.hub.decide(device_id, request_id, accept);
+                        }
                         Ok(other) => tracing::debug!(?other, "ws: mensagem ignorada"),
                         Err(e) => tracing::debug!(error = %e, "ws: JSON inválido"),
                     },

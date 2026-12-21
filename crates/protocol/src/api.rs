@@ -53,12 +53,55 @@ pub struct DeviceRegistered {
 pub struct DeviceInfo {
     pub id: Uuid,
     pub name: String,
+    /// Dono do PC (você ou um amigo).
+    pub owner: String,
+    pub mine: bool,
     pub public_key: String,
     pub online: bool,
     pub available: bool,
     /// Último contato com o servidor (segundos Unix).
     pub last_seen: Option<u64>,
     pub endpoints: Vec<Endpoint>,
+}
+
+/// O que o dono deixa um amigo fazer nos PCs dele.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FriendPermissions {
+    /// Teclado, mouse e controles.
+    pub control: bool,
+    pub audio: bool,
+    /// Conecta sem perguntar ao dono.
+    pub auto_accept: bool,
+}
+
+impl Default for FriendPermissions {
+    fn default() -> Self {
+        Self { control: true, audio: true, auto_accept: false }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FriendStatus {
+    Accepted,
+    /// Pediram sua amizade; falta você aceitar.
+    Incoming,
+    /// Você pediu; falta o outro aceitar.
+    Outgoing,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Friend {
+    pub user_id: Uuid,
+    pub username: String,
+    pub status: FriendStatus,
+    /// O que você deixa este amigo fazer nos seus PCs.
+    pub permissions: FriendPermissions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddFriend {
+    pub username: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

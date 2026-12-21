@@ -7,18 +7,28 @@ amigos, presença e autorização de sessões; o vídeo nunca passa por ele.
 ## Instalação (Arch / CachyOS)
 
 ```bash
-sudo pacman -S --needed clang pkgconf ffmpeg sdl3 libpipewire opus && cargo install --locked --git https://github.com/Lucassimaog6/Ponte ponte-cli
+sudo pacman -S --needed clang pkgconf ffmpeg sdl3 libpipewire opus gtk4 libadwaita && cargo install --locked --git https://github.com/Lucassimaog6/Ponte ponte-cli ponte-gui && ~/.cargo/bin/ponte-gui --install-desktop
 ```
 
-Precisa do Rust (`rustup` ou o pacote `rust`). Instala o comando `ponte` em `~/.cargo/bin`. Para atualizar, rode o mesmo comando com `--force`.
+Precisa do Rust (`rustup` ou o pacote `rust`). Instala `ponte` (linha de comando) e `ponte-gui` (a
+janela) em `~/.cargo/bin` e cria o atalho "Ponte" no menu de aplicativos. Para atualizar, rode o
+mesmo comando com `--force`.
 Precisa de Wayland com xdg-desktop-portal (KDE ou GNOME), PipeWire e GPU com VAAPI (AMD/Intel)
 ou NVENC (NVIDIA, driver ≥ 610). Para os controles de Xbox no host, `/dev/uinput` precisa estar
 liberado (o pacote `steam-devices` ou a Steam fazem isso).
 
+Abra o **Ponte** no menu: entre com o endereço do servidor e seu nome de usuário, ligue
+"Compartilhar a tela" no PC que vai ser acessado e clique em "Conectar" no outro. Na aba
+Amigos, peça amizade pelo nome de usuário. Quando um amigo pede para conectar, aparece uma
+notificação com Aceitar/Recusar.
+
+Pela linha de comando, o equivalente:
+
 ```bash
 ponte login --server http://meu-servidor:8095 --user ana   # uma vez por PC
 ponte host                                                 # no PC que compartilha a tela
-ponte connect pc-da-sala                                   # no outro PC
+ponte connect pc-da-sala                                   # no outro PC (ou bia/pc-da-sala, de um amigo)
+ponte friends add bia                                      # amizade; `ponte friends` lista
 ```
 
 ## Layout
@@ -35,7 +45,8 @@ ponte connect pc-da-sala                                   # no outro PC
 | `crates/audio` | Captura/reprodução PipeWire + Opus de 5 ms (FFI para a libopus do sistema), jitter buffer |
 | `apps/cli` | `ponte login` / `host` / `devices` / `connect` / `key` (o `host` com login é o serviço do PC) |
 | `apps/viewer` | Janela do stream (SDL3 + OpenGL ES, decode VAAPI); binário de loopback |
-| `apps/gui` | Launcher GTK4 (Fase 6) |
+| `apps/gui` | Janela GTK4/libadwaita: login, PCs, amigos e permissões, compartilhar a tela |
+| `crates/client` | Conta no servidor e API REST (usado pela CLI e pela GUI) |
 | `server` | axum + Postgres: contas, dispositivos, presença (WebSocket), tickets |
 | `deploy` | Postgres de dev, compose do servidor, serviço systemd do host |
 
@@ -210,4 +221,20 @@ ponte connect pc-da-sala       # pelo nome: o servidor emite o ticket e informa 
 - **Configuração do servidor:** `DATABASE_URL`, `PONTE_LISTEN` e `PONTE_SERVER_KEY_FILE` (chave
   que assina os tickets, criada se não existir). Trocar essa chave exige refazer o login nos PCs.
 - Amigos, pedidos de conexão com aceite e permissões por amigo chegam na Fase 6.
+
+### Amigos e interface (Fase 6)
+
+- **Amigos:** um pede amizade pelo nome de usuário e o outro aceita. Amigos veem os PCs um do
+  outro, com presença, e podem pedir conexão.
+- **Pedido de conexão:** ao conectar num PC de amigo, o servidor manda o pedido ao host, que
+  mostra uma notificação com Aceitar/Recusar. O servidor espera até 45 s e só emite o ticket se o
+  dono aceitar; só o próprio host pode responder pelos pedidos dele.
+- **Permissões por amigo** (o dono escolhe): controlar (teclado, mouse e controles), ouvir o áudio
+  e conectar sem perguntar. Elas vão no ticket, e o host as aplica na sessão.
+- **GUI** (`ponte-gui`): roda `ponte host` como processo filho quando "Compartilhar a tela" está
+  ligado e abre `ponte connect` ao clicar em "Conectar". A janela do stream continua sendo um
+  processo à parte.
+- Para testar a GUI sem abrir janela, dá para usar o backend Broadway do GTK:
+  `gtk4-broadwayd :5 --port 8085 & GDK_BACKEND=broadway BROADWAY_DISPLAY=:5 ponte-gui` e abrir
+  http://127.0.0.1:8085.
 

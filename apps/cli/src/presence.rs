@@ -16,10 +16,11 @@ use ponte_crypto::Keypair;
 use ponte_protocol::{
     api::ws_auth_message,
     signaling::{DeviceToServer, Endpoint, EndpointKind, ServerToDevice},
+    ticket::Permissions,
 };
 use tungstenite::{Message, client::IntoClientRequest, stream::MaybeTlsStream};
 
-use crate::account::Account;
+use ponte_client::Account;
 
 /// Endereço local usado para chegar em `probe` (sem mandar nada: UDP só
 /// escolhe a rota). Assim descobrimos o IP do Tailscale e o da LAN.
@@ -139,10 +140,14 @@ fn run(
         other => bail!("resposta inesperada do servidor: {other:?}"),
     }
 
-    // Lê com timeout curto para notar mudanças de disponibilidade.
-    set_read_timeout(&ws, Duration::from_millis(500))?;
+    // Lê com timeout curto para notar mudanças de disponibilidade e decisões.
+    set_read_timeout(&ws, Duration::from_millis(300))?;
     let mut since_heartbeat = std::time::Instant::now();
+    let (decision_tx, decision_rx) = crossbeam_channel::unbounded::<(uuid::Uuid, bool)>();
     loop {
+        for (request_id, accept) in decision_rx.try_iter() {
+            send(&mut ws, &DeviceToServer::ConnectDecision { request_id, accept })?;
+        }
         let now_available = available.load(Ordering::Relaxed);
         if now_available != sent_available {
             send(
@@ -159,9 +164,54 @@ fn run(
             Some(ServerToDevice::SessionReady { ticket, .. }) => {
                 tracing::info!(client = %ticket.ticket.client, session = %ticket.ticket.session_id, "sessão autorizada pelo servidor");
             }
+            Some(ServerToDevice::ConnectRequest { request_id, from_user, from_device, permissions }) => {
+                let control = permissions.contains(Permissions::CONTROL_INPUT);
+                println!(
+                    "{from_user} ({from_device}) quer conectar{}. Responda na notificação.",
+                    if control { " e controlar" } else { " (só ver)" }
+                );
+                let tx = decision_tx.clone();
+                std::thread::spawn(move || {
+                    let accept = ask_user(&from_user, &from_device, control);
+                    println!("Conexão de {from_user}: {}.", if accept { "aceita" } else { "recusada" });
+                    let _ = tx.send((request_id, accept));
+                });
+            }
             Some(ServerToDevice::Error { message }) => bail!("servidor: {message}"),
             Some(other) => tracing::debug!(?other, "mensagem do servidor"),
             None => {}
+        }
+    }
+}
+
+/// Pergunta pela notificação do desktop. Sem resposta (fechou, expirou ou não
+/// há servidor de notificações): recusa.
+fn ask_user(from_user: &str, from_device: &str, control: bool) -> bool {
+    let body = if control {
+        format!("{from_user} ({from_device}) quer ver e controlar este PC.")
+    } else {
+        format!("{from_user} ({from_device}) quer ver a tela deste PC.")
+    };
+    let shown = notify_rust::Notification::new()
+        .appname("Ponte")
+        .summary("Pedido de conexão")
+        .body(&body)
+        .icon("preferences-desktop-remote-desktop")
+        .action("accept", "Aceitar")
+        .action("deny", "Recusar")
+        .urgency(notify_rust::Urgency::Critical)
+        // O servidor espera 45 s pela decisão.
+        .timeout(notify_rust::Timeout::Milliseconds(40_000))
+        .show();
+    match shown {
+        Ok(handle) => {
+            let mut accept = false;
+            handle.wait_for_action(|action| accept = action == "accept");
+            accept
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "sem notificações; recusando o pedido");
+            false
         }
     }
 }

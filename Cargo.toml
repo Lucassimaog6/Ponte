@@ -18,6 +18,7 @@ ponte-transport = { path = "crates/transport" }
 ponte-input = { path = "crates/input" }
 ponte-audio = { path = "crates/audio" }
 ponte-viewer = { path = "apps/viewer" }
+ponte-client = { path = "crates/client" }
 
 anyhow = "1"
 thiserror = "2"

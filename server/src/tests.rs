@@ -280,3 +280,140 @@ async fn presence_and_tickets() {
     let h = s.devices(&a.access_token).await.into_iter().find(|d| d.id == host).unwrap();
     assert!(!h.online && h.last_seen.is_some());
 }
+
+impl TestServer {
+    async fn put<T: serde::de::DeserializeOwned>(
+        &self,
+        path: &str,
+        token: &str,
+        body: &impl serde::Serialize,
+    ) -> T {
+        self.http
+            .put(self.url(path))
+            .bearer_auth(token)
+            .json(body)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    async fn friends(&self, token: &str) -> Vec<Friend> {
+        self.http.get(self.url("/v1/friends")).bearer_auth(token).send().await.unwrap().json().await.unwrap()
+    }
+}
+
+async fn send_ws(ws: &mut Ws, msg: &DeviceToServer) {
+    ws.send(tungstenite::Message::Text(serde_json::to_string(msg).unwrap().into())).await.unwrap();
+}
+
+#[tokio::test]
+async fn friends_and_connection_requests() {
+    let Some(s) = TestServer::start().await else { return };
+    let ana = s.account("ana").await;
+    let bia = s.account("bia").await;
+    let (host_key, bia_key) = (Keypair::generate(), Keypair::generate());
+    let host = s.device(&ana, "pc-ana", &host_key).await.unwrap();
+    let bia_pc = s.device(&bia, "pc-bia", &bia_key).await.unwrap();
+    let mut host_ws = s.online(&ana.access_token, host, &host_key, 47900).await;
+    assert!(matches!(next(&mut host_ws).await, ServerToDevice::Welcome { .. }));
+    let mut bia_ws = s.online(&bia.access_token, bia_pc, &bia_key, 1).await;
+    assert!(matches!(next(&mut bia_ws).await, ServerToDevice::Welcome { .. }));
+
+    // Sem amizade: bia não vê nem conecta.
+    assert_eq!(s.devices(&bia.access_token).await.len(), 1);
+    let req = SessionRequest { client_device: bia_pc, host_device: host };
+    assert_eq!(
+        s.post::<SessionGrant>("/v1/sessions", Some(&bia.access_token), &req).await.unwrap_err().0,
+        403
+    );
+
+    // Pedido de amizade.
+    let f: Friend =
+        s.post("/v1/friends", Some(&bia.access_token), &AddFriend { username: "ANA".into() }).await.unwrap();
+    assert_eq!(f.status, FriendStatus::Outgoing);
+    assert_eq!(s.friends(&ana.access_token).await[0].status, FriendStatus::Incoming);
+    assert_eq!(s.devices(&bia.access_token).await.len(), 1, "pendente ainda não vê");
+    let err = s
+        .post::<Friend>("/v1/friends", Some(&bia.access_token), &AddFriend { username: "ninguem".into() })
+        .await;
+    assert_eq!(err.unwrap_err().0, 404);
+
+    // ana aceita: bia é avisada que o PC de ana está online e passa a vê-lo.
+    let resp = s
+        .http
+        .post(s.url(&format!("/v1/friends/{}/accept", bia.user_id)))
+        .bearer_auth(&ana.access_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        next(&mut bia_ws).await,
+        ServerToDevice::Presence { device_id: host, online: true, available: true }
+    );
+    assert_eq!(
+        next(&mut host_ws).await,
+        ServerToDevice::Presence { device_id: bia_pc, online: true, available: true }
+    );
+    let seen = s.devices(&bia.access_token).await;
+    let d = seen.iter().find(|d| d.id == host).unwrap();
+    assert!(!d.mine && d.online && d.owner == "ana");
+    assert!(seen[0].mine, "os próprios PCs vêm primeiro");
+
+    // Pedido de conexão: ana recusa.
+    let ask = |s: &TestServer| {
+        let (http, url, token) = (s.http.clone(), s.url("/v1/sessions"), bia.access_token.clone());
+        let req = req.clone();
+        tokio::spawn(async move { http.post(url).bearer_auth(token).json(&req).send().await.unwrap() })
+    };
+    let pending = ask(&s);
+    let ServerToDevice::ConnectRequest { request_id, from_user, from_device, permissions } =
+        next(&mut host_ws).await
+    else {
+        panic!("esperava ConnectRequest")
+    };
+    assert_eq!((from_user.as_str(), from_device.as_str()), ("bia", "pc-bia"));
+    assert!(permissions.contains(ponte_protocol::ticket::Permissions::CONTROL_INPUT));
+    send_ws(&mut host_ws, &DeviceToServer::ConnectDecision { request_id, accept: false }).await;
+    assert_eq!(pending.await.unwrap().status().as_u16(), 403);
+
+    // ana aceita (com controle desligado para bia): sai um ticket só de ver + áudio.
+    let p = FriendPermissions { control: false, audio: true, auto_accept: false };
+    let _: FriendPermissions =
+        s.put(&format!("/v1/friends/{}/permissions", bia.user_id), &ana.access_token, &p).await;
+    let pending = ask(&s);
+    let ServerToDevice::ConnectRequest { request_id, .. } = next(&mut host_ws).await else { panic!() };
+    // Outro PC não decide pelo host.
+    send_ws(&mut bia_ws, &DeviceToServer::ConnectDecision { request_id, accept: true }).await;
+    send_ws(&mut host_ws, &DeviceToServer::ConnectDecision { request_id, accept: true }).await;
+    let grant: SessionGrant = pending.await.unwrap().json().await.unwrap();
+    let perms = grant.ticket.ticket.permissions;
+    assert!(!perms.contains(ponte_protocol::ticket::Permissions::CONTROL_INPUT));
+    assert!(perms.contains(ponte_protocol::ticket::Permissions::AUDIO));
+    assert!(matches!(next(&mut host_ws).await, ServerToDevice::SessionReady { .. }));
+
+    // Com auto_accept, nem pergunta.
+    let p = FriendPermissions { control: true, audio: true, auto_accept: true };
+    let _: FriendPermissions =
+        s.put(&format!("/v1/friends/{}/permissions", bia.user_id), &ana.access_token, &p).await;
+    let _: SessionGrant = s.post("/v1/sessions", Some(&bia.access_token), &req).await.unwrap();
+    assert!(matches!(next(&mut host_ws).await, ServerToDevice::SessionReady { .. }));
+
+    // Desfeita a amizade, volta a ser proibido.
+    let resp = s
+        .http
+        .delete(s.url(&format!("/v1/friends/{}", ana.user_id)))
+        .bearer_auth(&bia.access_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    assert_eq!(
+        s.post::<SessionGrant>("/v1/sessions", Some(&bia.access_token), &req).await.unwrap_err().0,
+        403
+    );
+    assert!(s.friends(&ana.access_token).await.is_empty());
+}

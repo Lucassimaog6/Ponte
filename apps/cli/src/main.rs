@@ -8,7 +8,6 @@
 //! ponte connect 100.x.y.z --host-key <chave>  # direto, sem servidor
 //! ```
 
-mod account;
 mod client;
 mod host;
 mod keys;
@@ -35,8 +34,92 @@ enum Command {
     Login(LoginArgs),
     /// Sai da conta neste PC.
     Logout,
-    /// Lista os PCs da conta.
+    /// Lista os seus PCs e os dos amigos.
     Devices,
+    /// Amigos: lista, pede amizade, aceita, remove.
+    Friends {
+        #[command(subcommand)]
+        action: Option<FriendAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum FriendAction {
+    /// Pede amizade (ou aceita, se a pessoa já pediu).
+    Add { user: String },
+    /// Desfaz a amizade ou recusa o pedido.
+    Remove { user: String },
+    /// O que este amigo pode fazer nos seus PCs.
+    Allow {
+        user: String,
+        /// Teclado, mouse e controles.
+        #[arg(long, action = clap::ArgAction::Set)]
+        control: Option<bool>,
+        #[arg(long, action = clap::ArgAction::Set)]
+        audio: Option<bool>,
+        /// Conecta sem perguntar.
+        #[arg(long, action = clap::ArgAction::Set)]
+        auto_accept: Option<bool>,
+    },
+}
+
+fn friends(action: Option<FriendAction>) -> anyhow::Result<()> {
+    use ponte_protocol::api::FriendStatus;
+    let mut a = ponte_client::Account::require()?;
+    let find = |a: &mut ponte_client::Account, user: &str| -> anyhow::Result<ponte_protocol::api::Friend> {
+        let lower = user.to_lowercase();
+        a.friends()?
+            .into_iter()
+            .find(|f| f.username == lower)
+            .ok_or_else(|| anyhow::anyhow!("{user} não está nos seus amigos"))
+    };
+    match action {
+        None => {
+            let list = a.friends()?;
+            if list.is_empty() {
+                println!("Nenhum amigo. `ponte friends add <usuário>` pede amizade.");
+            }
+            for f in list {
+                let status = match f.status {
+                    FriendStatus::Accepted => {
+                        let p = f.permissions;
+                        let yes = |b: bool| if b { "sim" } else { "não" };
+                        format!(
+                            "amigo (controle: {}, áudio: {}, sem perguntar: {})",
+                            yes(p.control),
+                            yes(p.audio),
+                            yes(p.auto_accept)
+                        )
+                    }
+                    FriendStatus::Incoming => "pediu sua amizade (`ponte friends add` aceita)".into(),
+                    FriendStatus::Outgoing => "pedido enviado".into(),
+                };
+                println!("{:<20} {status}", f.username);
+            }
+        }
+        Some(FriendAction::Add { user }) => {
+            let f = a.add_friend(&user)?;
+            match f.status {
+                FriendStatus::Accepted => println!("{} agora é seu amigo.", f.username),
+                _ => println!("Pedido enviado a {}.", f.username),
+            }
+        }
+        Some(FriendAction::Remove { user }) => {
+            let f = find(&mut a, &user)?;
+            a.remove_friend(f.user_id)?;
+            println!("{} removido.", f.username);
+        }
+        Some(FriendAction::Allow { user, control, audio, auto_accept }) => {
+            let f = find(&mut a, &user)?;
+            let mut p = f.permissions;
+            p.control = control.unwrap_or(p.control);
+            p.audio = audio.unwrap_or(p.audio);
+            p.auto_accept = auto_accept.unwrap_or(p.auto_accept);
+            a.set_friend_permissions(f.user_id, p)?;
+            println!("Permissões de {} atualizadas.", f.username);
+        }
+    }
+    Ok(())
 }
 
 #[derive(clap::Args)]
@@ -52,25 +135,17 @@ struct LoginArgs {
     name: Option<String>,
 }
 
-fn hostname() -> String {
-    std::fs::read_to_string("/etc/hostname")
-        .ok()
-        .map(|h| h.trim().to_owned())
-        .filter(|h| !h.is_empty())
-        .unwrap_or_else(|| "linux".into())
-}
-
 fn login(args: LoginArgs) -> anyhow::Result<()> {
     let keys = keys::device_keypair()?;
-    let name = args.name.unwrap_or_else(hostname);
-    let a = account::login(&args.server, &args.user, &name, &keys)?;
+    let name = args.name.unwrap_or_else(ponte_client::hostname);
+    let a = ponte_client::login(&args.server, &args.user, &name, &keys)?;
     println!("Entrou como {} em {}. Este PC: {} ({}).", a.username, a.server, a.device_name, a.device_id);
     println!("Rode `ponte host` para ficar online e aceitar conexões.");
     Ok(())
 }
 
 fn devices() -> anyhow::Result<()> {
-    let mut a = account::Account::require()?;
+    let mut a = ponte_client::Account::require()?;
     let list = a.devices()?;
     if list.is_empty() {
         println!("Nenhum PC na conta.");
@@ -80,14 +155,15 @@ fn devices() -> anyhow::Result<()> {
             (true, true) => "online".to_owned(),
             (true, false) => "online (em sessão)".to_owned(),
             (false, _) => match d.last_seen {
-                Some(t) => format!("offline (visto há {})", ago(account::now().saturating_sub(t))),
+                Some(t) => format!("offline (visto há {})", ago(ponte_client::now().saturating_sub(t))),
                 None => "offline".to_owned(),
             },
         };
         let me = if d.id == a.device_id { "  ← este PC" } else { "" };
+        let name = if d.mine { d.name.clone() } else { format!("{}/{}", d.owner, d.name) };
         let addrs: Vec<String> = d.endpoints.iter().map(|e| e.addr.ip().to_string()).collect();
         let addrs = if addrs.is_empty() { String::new() } else { format!("  [{}]", addrs.join(", ")) };
-        println!("{:<24} {status}{addrs}{me}", d.name);
+        println!("{name:<24} {status}{addrs}{me}");
     }
     Ok(())
 }
@@ -113,7 +189,7 @@ fn main() -> anyhow::Result<()> {
         Command::Connect(args) => client::run(args),
         Command::Login(args) => login(args),
         Command::Logout => {
-            if account::logout()? {
+            if ponte_client::logout()? {
                 println!("Saiu da conta.");
             } else {
                 println!("Não havia login.");
@@ -121,5 +197,6 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Devices => devices(),
+        Command::Friends { action } => friends(action),
     }
 }

@@ -22,7 +22,7 @@ jobs:
       DATABASE_URL: postgres://ponte:ponte@postgres:5432/ponte
     steps:
       - name: Dependências do sistema
-        run: pacman -Syu --noconfirm --needed base-devel git clang pkgconf rustup ffmpeg sdl3 libpipewire opus
+        run: pacman -Syu --noconfirm --needed base-devel git clang pkgconf rustup ffmpeg sdl3 libpipewire opus gtk4 libadwaita
       - uses: actions/checkout@v4
       - name: Rust
         run: rustup default stable && rustup component add rustfmt clippy

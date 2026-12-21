@@ -22,7 +22,9 @@ use ponte_protocol::{
 use ponte_transport::{Incoming, Output, Reassembler, RecvBuf, Session};
 use ponte_viewer::{Present, WindowOptions, run_window};
 
-use crate::{account::Account, keys};
+use ponte_client::Account;
+
+use crate::keys;
 
 const PING_EVERY: Duration = Duration::from_millis(200);
 /// Quanto esperar pelos shards de um frame antes de dá-lo como perdido.
@@ -105,6 +107,9 @@ fn resolve_target(args: &Args, keypair: &ponte_crypto::Keypair) -> anyhow::Resul
         }
         if !device.online {
             bail!("{} está offline (o `ponte host` não está rodando lá)", device.name);
+        }
+        if !device.mine {
+            println!("Pedindo para {} aceitar a conexão…", device.owner);
         }
         let grant = account.request_session(device.id)?;
         tracing::info!(session = %grant.session_id, "sessão autorizada pelo servidor");

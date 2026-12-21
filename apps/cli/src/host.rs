@@ -24,10 +24,9 @@ use ponte_protocol::{
 };
 use ponte_transport::{Accepted, Incoming, Listener, OutgoingFrame, RecvBuf, Session, shard_frame};
 
-use crate::{
-    account::{self, Account},
-    keys, presence,
-};
+use ponte_client::{self as account, Account};
+
+use crate::{keys, presence};
 
 /// Sem nenhum pacote do cliente por esse tempo, a sessão acaba.
 const PEER_TIMEOUT: Duration = Duration::from_secs(5);

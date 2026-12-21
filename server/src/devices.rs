@@ -81,20 +81,26 @@ pub async fn register(
     Ok(Json(DeviceRegistered { device_id }))
 }
 
+/// Seus PCs e os dos amigos, com presença.
 pub async fn list(State(state): State<AppState>, user: AuthUser) -> Result<Json<Vec<DeviceInfo>>> {
-    let rows: Vec<(Uuid, String, Vec<u8>, Option<i64>)> = sqlx::query_as(
-        "SELECT id, name, public_key, last_seen FROM devices WHERE user_id = $1 ORDER BY name",
+    let owners: Vec<Uuid> = crate::friends::audience(&state, user.id).await?.into_iter().collect();
+    type Row = (Uuid, String, Vec<u8>, Option<i64>, Uuid, String);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT d.id, d.name, d.public_key, d.last_seen, u.id, u.username FROM devices d
+         JOIN users u ON u.id = d.user_id WHERE d.user_id = ANY($1) ORDER BY u.username, d.name",
     )
-    .bind(user.id)
+    .bind(&owners)
     .fetch_all(&state.db)
     .await?;
-    let out = rows
+    let mut out: Vec<DeviceInfo> = rows
         .into_iter()
-        .map(|(id, name, key, last_seen)| {
+        .map(|(id, name, key, last_seen, owner_id, owner)| {
             let presence = state.hub.presence(id);
             DeviceInfo {
                 id,
                 name,
+                owner,
+                mine: owner_id == user.id,
                 public_key: hex::encode(key),
                 online: presence.is_some(),
                 available: presence.as_ref().is_some_and(|p| p.available),
@@ -103,6 +109,8 @@ pub async fn list(State(state): State<AppState>, user: AuthUser) -> Result<Json<
             }
         })
         .collect();
+    // Os seus primeiro.
+    out.sort_by_key(|d| !d.mine);
     Ok(Json(out))
 }
 
