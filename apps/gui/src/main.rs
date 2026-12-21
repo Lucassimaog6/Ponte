@@ -82,6 +82,12 @@ struct Ui {
     /// Última lista de amigos mostrada (redesenhar fecharia as linhas abertas).
     friends_shown: RefCell<Option<Vec<(uuid::Uuid, FriendStatus, FriendPermissions)>>>,
     user_label: gtk::Label,
+    /// Aviso de versão nova (no topo da tela principal).
+    banner: RefCell<Option<adw::Banner>>,
+    /// Versão nova encontrada, para o botão Atualizar.
+    update: RefCell<Option<ponte_client::update::Release>>,
+    /// Começar compartilhando (`--share`, usado ao reabrir depois de atualizar).
+    resume_sharing: Cell<bool>,
 }
 
 impl Ui {
@@ -115,6 +121,9 @@ impl Ui {
             friends_rows: Rows::default(),
             friends_shown: RefCell::new(None),
             user_label: gtk::Label::new(None),
+            banner: RefCell::new(None),
+            update: RefCell::new(None),
+            resume_sharing: Cell::new(std::env::args().any(|a| a == "--share")),
         });
 
         let weak = Rc::downgrade(&ui);
@@ -140,6 +149,14 @@ impl Ui {
         glib::timeout_add_seconds_local(5, move || {
             let Some(ui) = weak.upgrade() else { return glib::ControlFlow::Break };
             ui.refresh_devices();
+            glib::ControlFlow::Continue
+        });
+        // Versão nova: ao abrir e a cada 6 h.
+        ui.check_update();
+        let weak = Rc::downgrade(&ui);
+        glib::timeout_add_seconds_local(6 * 3600, move || {
+            let Some(ui) = weak.upgrade() else { return glib::ControlFlow::Break };
+            ui.check_update();
             glib::ControlFlow::Continue
         });
         let weak = Rc::downgrade(&ui);
@@ -278,13 +295,33 @@ impl Ui {
         let menu = gtk::MenuButton::builder().icon_name("open-menu-symbolic").popover(&popover).build();
         header.pack_end(&menu);
 
+        let banner = adw::Banner::builder().button_label("Atualizar").build();
+        let ui = Rc::downgrade(self);
+        banner.connect_button_clicked(move |banner| {
+            if let Some(ui) = ui.upgrade() {
+                banner.set_button_label(None);
+                banner.set_title("Atualizando…");
+                ui.apply_update();
+            }
+        });
+        if let Some(r) = self.update.borrow().as_ref() {
+            banner.set_title(&format!("Versão {} disponível", r.version));
+            banner.set_revealed(true);
+        }
+        *self.banner.borrow_mut() = Some(banner.clone());
+
         let view = adw::ToolbarView::new();
         view.add_top_bar(&header);
+        view.add_top_bar(&banner);
         view.set_content(Some(&stack));
         self.toasts.set_child(Some(&view));
 
         self.refresh_devices();
         self.refresh_friends();
+        // Reaberto pela atualização enquanto compartilhava: volta a compartilhar.
+        if self.resume_sharing.take() {
+            self.share.set_active(true);
+        }
     }
 
     fn pcs_page(self: &Rc<Self>) -> adw::PreferencesPage {
@@ -349,6 +386,68 @@ impl Ui {
             page.add(g);
         }
         page
+    }
+
+    // ---------- atualização ----------
+
+    /// Procura versão nova; só avisa se der para atualizar por aqui
+    /// (instalação do install.sh, não binário de desenvolvimento).
+    fn check_update(self: &Rc<Self>) {
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            let found = gio::spawn_blocking(|| {
+                ponte_client::update::install_dir().ok()?;
+                ponte_client::update::check().ok().flatten()
+            })
+            .await
+            .ok()
+            .flatten();
+            let Some(release) = found else { return };
+            tracing::info!(versão = release.version, "versão nova disponível");
+            if let Some(banner) = ui.banner.borrow().as_ref() {
+                banner.set_title(&format!("Versão {} disponível", release.version));
+                banner.set_button_label(Some("Atualizar"));
+                banner.set_revealed(true);
+            }
+            *ui.update.borrow_mut() = Some(release);
+        });
+    }
+
+    /// Baixa, troca os binários e reabre a janela já na versão nova.
+    fn apply_update(self: &Rc<Self>) {
+        let Some(release) = self.update.borrow().clone() else { return };
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            let result = gio::spawn_blocking(move || {
+                let dir = ponte_client::update::install_dir()?;
+                ponte_client::update::install(&release, &dir)?;
+                ponte_client::update::restart_host_service();
+                anyhow::Ok(dir)
+            })
+            .await;
+            match result {
+                Ok(Ok(dir)) => {
+                    let sharing = ui.host.borrow().is_some();
+                    ui.stop_host();
+                    // Troca este processo pelo binário novo (mesmo app, mesma janela).
+                    use std::os::unix::process::CommandExt;
+                    let mut cmd = std::process::Command::new(dir.join("ponte-gui"));
+                    if sharing {
+                        cmd.arg("--share");
+                    }
+                    let err = cmd.exec();
+                    ui.toast(&format!("atualizado, mas não deu para reabrir: {err}"));
+                }
+                Ok(Err(e)) => {
+                    ui.toast(&format!("{e:#}"));
+                    if let Some(b) = ui.banner.borrow().as_ref() {
+                        b.set_title("Não deu para atualizar");
+                        b.set_button_label(Some("Tentar de novo"));
+                    }
+                }
+                Err(_) => ui.toast("erro interno"),
+            }
+        });
     }
 
     // ---------- PCs ----------

@@ -11,18 +11,14 @@ curl -fsSL https://raw.githubusercontent.com/Lucassimaog6/Ponte/main/install.sh 
 ```
 
 Baixa o último release (binários compilados no Arch) para `~/.local/bin`, instala as
-dependências que faltarem pelo pacman e cria o atalho "Ponte" no menu. **Para atualizar, rode o
-mesmo comando.** Para fixar uma versão: `PONTE_VERSION=v0.2.0 sh install.sh`.
+dependências que faltarem pelo pacman e cria o atalho "Ponte" no menu. Para fixar uma versão:
+`PONTE_VERSION=v0.2.0 sh install.sh`.
 
-Ou pelo AUR (atualiza junto com o sistema, pelo `paru`/`yay`):
-
-```bash
-paru -S ponte-bin     # binário do último release
-paru -S ponte-git     # compila do main
-```
-
-Os pacotes instalam em `/usr/bin` e trazem o serviço `ponte-host` (systemd `--user`). Os
-PKGBUILDs ficam em `packaging/aur/`.
+**Atualizações:** a janela confere ao abrir (e a cada 6 h) se há release novo e mostra uma faixa
+"Versão X disponível" com o botão **Atualizar**, que baixa, confere o sha256, troca os binários e
+reabre a janela. Se estava compartilhando a tela, volta a compartilhar. Pela linha de comando:
+`ponte update` (ou `ponte update --check` só para ver; `--force` reinstala). O serviço
+`ponte-host`, se estiver rodando, é reiniciado na versão nova.
 
 Compilando do código (precisa do Rust):
 
@@ -266,7 +262,4 @@ sha256) no release, e a imagem `ghcr.io/lucassimaog6/ponte-server:X.Y.Z` (e `:la
 git tag v0.2.0 && git push origin v0.2.0
 ```
 
-Depois do release, para atualizar o `ponte-bin` no AUR, ajuste `pkgver` e `sha256sums` (do
-arquivo `.sha256` do release) em `packaging/aur/ponte-bin/PKGBUILD`, gere o `.SRCINFO` com
-`makepkg --printsrcinfo > .SRCINFO` e envie ao repositório do AUR.
 

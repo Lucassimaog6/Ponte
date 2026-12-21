@@ -5,6 +5,8 @@
 //! tokens, o id deste dispositivo e a chave pública do servidor, guardada no
 //! login (é ela que o host usa para validar os tickets).
 
+pub mod update;
+
 use std::{
     path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},

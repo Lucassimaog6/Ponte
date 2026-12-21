@@ -20,3 +20,6 @@ serde_json.workspace = true
 uuid.workspace = true
 ureq = { version = "3", features = ["json"] }
 hex = "0.4"
+sha2 = "0.10"
+flate2 = "1"
+tar = "0.4"

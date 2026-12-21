@@ -16,7 +16,7 @@ mod presence;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "ponte", about = "Streaming de tela de baixa latência entre PCs (Tailscale)")]
+#[command(name = "ponte", version, about = "Streaming de tela de baixa latência entre PCs (Tailscale)")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -36,6 +36,15 @@ enum Command {
     Logout,
     /// Lista os seus PCs e os dos amigos.
     Devices,
+    /// Atualiza o Ponte para o último release do GitHub.
+    Update {
+        /// Só verifica se há versão nova.
+        #[arg(long)]
+        check: bool,
+        /// Reinstala o último release mesmo que já seja a versão atual.
+        #[arg(long)]
+        force: bool,
+    },
     /// Amigos: lista, pede amizade, aceita, remove.
     Friends {
         #[command(subcommand)]
@@ -61,6 +70,28 @@ enum FriendAction {
         #[arg(long, action = clap::ArgAction::Set)]
         auto_accept: Option<bool>,
     },
+}
+
+fn update(check_only: bool, force: bool) -> anyhow::Result<()> {
+    use ponte_client::update;
+    let latest = update::latest()?;
+    if !force && !update::is_newer(&latest.version, update::CURRENT) {
+        println!("O Ponte {} já é a versão mais nova.", update::CURRENT);
+        return Ok(());
+    }
+    let release = latest;
+    println!("Último release: {} (instalada: {}).", release.version, update::CURRENT);
+    if check_only {
+        return Ok(());
+    }
+    let dir = update::install_dir()?;
+    println!("Baixando…");
+    for path in update::install(&release, &dir)? {
+        println!("Atualizado: {}", path.display());
+    }
+    update::restart_host_service();
+    println!("Pronto. Feche e abra o Ponte para usar a versão {}.", release.version);
+    Ok(())
 }
 
 fn friends(action: Option<FriendAction>) -> anyhow::Result<()> {
@@ -197,6 +228,7 @@ fn main() -> anyhow::Result<()> {
             Ok(())
         }
         Command::Devices => devices(),
+        Command::Update { check, force } => update(check, force),
         Command::Friends { action } => friends(action),
     }
 }
