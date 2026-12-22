@@ -376,7 +376,12 @@ fn run_pipewire(
     let pw_err = |e: pw::Error| CaptureError::PipeWire(e.to_string());
     pw::init();
     let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(pw_err)?;
-    let context = pw::context::ContextRc::new(&mainloop, None).map_err(pw_err)?;
+    // Sem module-rt: com o rtkit, o PipeWire põe uma thread nossa em tempo
+    // real, e o processo herda um RLIMIT_RTTIME que o kernel aplica com
+    // SIGKILL (visto no KDE/CachyOS com rtkit 0.14). Os buffers de 5 ms não
+    // precisam de prioridade de tempo real.
+    let context = pw::context::ContextRc::new(&mainloop, Some(properties! { "module.rt" => "false" }))
+        .map_err(pw_err)?;
     let core = context.connect_fd_rc(session.fd, None).map_err(pw_err)?;
 
     let stream = pw::stream::StreamBox::new(
