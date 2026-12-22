@@ -5,7 +5,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -22,11 +22,31 @@ use ponte_protocol::{
     media::{MediaHeader, MediaKind},
     ticket::{Permissions, SignedTicket},
 };
-use ponte_transport::{Accepted, Incoming, Listener, OutgoingFrame, RecvBuf, Session, shard_frame};
+use ponte_transport::{
+    Accepted, Incoming, Listener, OutgoingFrame, RateController, RecvBuf, Session, shard_frame,
+};
 
 use ponte_client::{self as account, Account};
 
 use crate::{keys, presence};
+
+/// Pedidos do loop de controle para a thread de encode.
+struct EncoderSignals {
+    /// O cliente perdeu frames: o próximo sai como keyframe.
+    keyframe: AtomicBool,
+    /// Fração do bitrate (bits de um f32), do controle de congestionamento.
+    scale: AtomicU32,
+}
+
+impl EncoderSignals {
+    fn new() -> Self {
+        Self { keyframe: AtomicBool::new(false), scale: AtomicU32::new(1.0f32.to_bits()) }
+    }
+
+    fn scale(&self) -> f32 {
+        f32::from_bits(self.scale.load(Ordering::Relaxed))
+    }
+}
 
 /// Sem nenhum pacote do cliente por esse tempo, a sessão acaba.
 const PEER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -216,7 +236,7 @@ fn stream(
         }
     };
     let running = Arc::new(AtomicBool::new(true));
-    let keyframe = Arc::new(AtomicBool::new(false));
+    let signals = Arc::new(EncoderSignals::new());
     // A captura abre na thread de encode: na 1ª vez o portal espera alguém aceitar
     // o diálogo no host, e enquanto isso o loop de controle precisa responder.
     let (input_tx, input_rx) = crossbeam_channel::bounded::<Option<RemoteInput>>(1);
@@ -228,9 +248,9 @@ fn stream(
         remote_input: perms.input,
     };
     let encode = {
-        let (session, running, keyframe) = (session.clone(), running.clone(), keyframe.clone());
+        let (session, running, signals) = (session.clone(), running.clone(), signals.clone());
         std::thread::Builder::new().name("ponte-encode".into()).spawn(move || {
-            let result = capture_and_encode(source, encoder, config, &session, &running, &keyframe, input_tx);
+            let result = capture_and_encode(source, encoder, config, &session, &running, &signals, input_tx);
             if let Err(e) = &result {
                 // Avisa o cliente em vez de simplesmente parar de mandar vídeo.
                 let _ = session.send_control(&ControlMsg::Bye { reason: format!("o host parou: {e:#}") });
@@ -242,7 +262,7 @@ fn stream(
     };
 
     let audio = perms.audio.then(|| start_audio(session.clone(), running.clone())).flatten();
-    let result = control_loop(&session, &running, &keyframe, input_rx, perms.input);
+    let result = control_loop(&session, &running, &signals, input_rx, perms.input);
     running.store(false, Ordering::Relaxed);
     if let Some(audio) = audio {
         let _ = audio.join();
@@ -276,7 +296,7 @@ fn capture_and_encode(
     config: StreamConfig,
     session: &Session,
     running: &Arc<AtomicBool>,
-    keyframe: &Arc<AtomicBool>,
+    signals: &Arc<EncoderSignals>,
     input_tx: crossbeam_channel::Sender<Option<RemoteInput>>,
 ) -> anyhow::Result<()> {
     let capture = if source.test_pattern {
@@ -291,20 +311,20 @@ fn capture_and_encode(
     }
     let _ = input_tx.send(capture.input.clone());
     let frames = capture.frames().clone();
-    encode_loop(encoder, config, frames, session.clone(), running.clone(), keyframe.clone())
+    encode_loop(encoder, config, frames, session.clone(), running.clone(), signals.clone())
 }
 
 fn control_loop(
     session: &Session,
     running: &AtomicBool,
-    keyframe: &AtomicBool,
+    signals: &EncoderSignals,
     input_rx: crossbeam_channel::Receiver<Option<RemoteInput>>,
     allow_gamepads: bool,
 ) -> anyhow::Result<Option<(Vec<u8>, SocketAddr)>> {
     let mut pressed = PressedState::default();
     let mut input = None;
     let result =
-        control_loop_inner(session, running, keyframe, &input_rx, &mut input, &mut pressed, allow_gamepads);
+        control_loop_inner(session, running, signals, &input_rx, &mut input, &mut pressed, allow_gamepads);
     // Nada pode ficar pressionado depois que o cliente sai (ou cai).
     if let Some(input) = &input {
         for event in pressed.release_all() {
@@ -317,7 +337,7 @@ fn control_loop(
 fn control_loop_inner(
     session: &Session,
     running: &AtomicBool,
-    keyframe: &AtomicBool,
+    signals: &EncoderSignals,
     input_rx: &crossbeam_channel::Receiver<Option<RemoteInput>>,
     input: &mut Option<RemoteInput>,
     pressed: &mut PressedState,
@@ -331,6 +351,7 @@ fn control_loop_inner(
     let mut last_seen = Instant::now();
     let mut requests = 0u32;
     let mut window = Instant::now();
+    let mut rate = RateController::new();
     while running.load(Ordering::Relaxed) {
         if last_seen.elapsed() > PEER_TIMEOUT {
             tracing::info!("cliente sumiu (sem pacotes há {PEER_TIMEOUT:?})");
@@ -367,7 +388,7 @@ fn control_loop_inner(
                 last_seen = Instant::now();
                 match msg {
                     ControlMsg::RequestKeyframe => {
-                        keyframe.store(true, Ordering::Relaxed);
+                        signals.keyframe.store(true, Ordering::Relaxed);
                         requests += 1;
                     }
                     ControlMsg::Ping(t) => {
@@ -399,6 +420,18 @@ fn control_loop_inner(
                             input.send(event);
                         }
                     }
+                    ControlMsg::Stats(stats) => {
+                        if let Some(scale) = rate.on_stats(&stats, Instant::now()) {
+                            tracing::info!(
+                                bitrate = format!("{:.0}%", scale * 100.0),
+                                perdidos = stats.frames_lost,
+                                recebidos = stats.frames_received,
+                                rtt_ms = format!("{:.1}", stats.rtt_us as f64 / 1000.0),
+                                "ajuste de bitrate"
+                            );
+                            signals.scale.store(scale.to_bits(), Ordering::Relaxed);
+                        }
+                    }
                     ControlMsg::Bye { reason } => {
                         tracing::info!(reason, "cliente encerrou");
                         return Ok(None);
@@ -427,10 +460,11 @@ fn encode_loop(
     frames: crossbeam_channel::Receiver<ponte_capture::CapturedFrame>,
     session: Session,
     running: Arc<AtomicBool>,
-    keyframe: Arc<AtomicBool>,
+    signals: Arc<EncoderSignals>,
 ) -> anyhow::Result<()> {
     let result = (|| {
         let mut frame_id = 0u32;
+        let mut applied_scale = 1.0f32;
         let (mut window, mut frames_out, mut bytes, mut enc_us, mut keyframes) =
             (Instant::now(), 0u32, 0u64, 0u64, 0u32);
         while running.load(Ordering::Relaxed) {
@@ -441,8 +475,13 @@ fn encode_loop(
                     anyhow::bail!("a captura da tela terminou (a sessão do portal foi fechada?)")
                 }
             };
-            if keyframe.swap(false, Ordering::Relaxed) {
+            if signals.keyframe.swap(false, Ordering::Relaxed) {
                 encoder.request_keyframe();
+            }
+            let scale = signals.scale();
+            if scale != applied_scale {
+                encoder.set_bitrate_scale(scale);
+                applied_scale = scale;
             }
             let Some(pkt) = encoder.encode(frame)? else { continue };
             let out = OutgoingFrame {

@@ -250,6 +250,30 @@ ponte connect pc-da-sala       # pelo nome: o servidor emite o ticket e informa 
 - Para testar a GUI sem abrir janela, dá para usar o backend Broadway do GTK:
   `gtk4-broadwayd :5 --port 8085 & GDK_BACKEND=broadway BROADWAY_DISPLAY=:5 ponte-gui` e abrir
   http://127.0.0.1:8085.
+- O botão "Conectar" mostra o andamento (aprovação, conexão, reconexão). O log do último
+  `ponte connect` aberto pela GUI fica em `~/.local/state/ponte/connect.log`.
+
+### Rede instável (Fase 7)
+
+- **Bitrate adaptativo:** o cliente manda a cada segundo os frames recebidos e perdidos, os shards
+  recuperados pelo FEC e o RTT. O host responde com AIMD: corta 30% quando há perda acima de 2% ou
+  quando o RTT sobe 25 ms acima do mínimo recente (fila se formando), e sobe 8% depois de 3 s
+  limpos. Perda sem o RTT subir (Wi-Fi ruim) não derruba o bitrate abaixo de 40%, porque baixar
+  não resolve esse caso. O NVENC muda o bitrate sem reabrir; o VAAPI reabre o encoder (alguns ms,
+  com um keyframe). Para testar: `PONTE_SIM_LOSS=0.1 ponte host …` e procurar "ajuste de
+  bitrate" no log.
+- **Reconexão:** se o host passar 5 s em silêncio, o cliente tenta reconectar por até 60 s, com
+  ticket novo e handshake novo, sem fechar a janela. O servidor não pede aprovação de novo para o
+  mesmo par de PCs que teve uma sessão aprovada nos últimos 10 min.
+- **Direto ou relay:** o cliente consulta `tailscale status --json` durante a sessão e avisa por
+  onde os pacotes passam: direto (P2P) ou por um relay DERP, que funciona mas tem mais latência. A
+  GUI mostra isso no botão do PC ("Conectado · direto" ou "Conectado · relay").
+
+### Fora do Tailscale (Fase 8: não planejada)
+
+ICE, STUN e TURN só seriam necessários para quem não tem Tailscale, e exigiriam expor o servidor
+na internet. Como todos os PCs usam Tailscale, que já atravessa NAT e usa relay DERP quando
+precisa, essa fase ficou de fora.
 
 ### Releases
 

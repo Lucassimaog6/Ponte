@@ -136,6 +136,9 @@ pub trait Encoder: Send {
     fn encode(&mut self, frame: CapturedFrame) -> Result<Option<EncodedFrame>, CodecError>;
     /// Força o próximo frame a ser keyframe (pedido do cliente após perda).
     fn request_keyframe(&mut self);
+    /// Fração (`MIN_BITRATE_SCALE..=1`) do bitrate configurado, ajustada pelo
+    /// controle de congestionamento. Vale a partir do próximo frame.
+    fn set_bitrate_scale(&mut self, scale: f32);
     fn config(&self) -> &StreamConfig;
     fn backend(&self) -> GpuBackend;
     /// Aceita frames dmabuf; se não, a captura deve entregar na CPU (SHM).
@@ -212,6 +215,14 @@ pub fn open_decoder(codec: Codec, want_dmabuf: bool) -> Result<Box<dyn Decoder>,
 pub fn low_latency_config(codec: Codec, width: u32, height: u32, fps: u32) -> StreamConfig {
     let bitrate_kbps = if width == 0 || height == 0 { 0 } else { auto_bitrate_kbps(width, height, fps) };
     StreamConfig { codec, width, height, fps, bitrate_kbps, fec_percent: 20 }
+}
+
+/// Menor fração do bitrate que o controle de congestionamento usa.
+pub const MIN_BITRATE_SCALE: f32 = 0.15;
+
+/// Bitrate configurado (`kbps`) reduzido pela fração `scale`.
+pub fn scaled_kbps(kbps: u32, scale: f32) -> u32 {
+    ((kbps as f32 * scale.clamp(MIN_BITRATE_SCALE, 1.0)) as u32).max(1_000)
 }
 
 /// ~0,1 bit por pixel por frame: 1440p60 ≈ 22 Mbps, 1080p60 ≈ 12 Mbps.

@@ -22,6 +22,10 @@ use crate::{
 /// Validade do ticket: só precisa durar até o handshake.
 pub const TICKET_TTL: u64 = 60;
 
+/// Uma sessão aprovada vale para reconexões do mesmo cliente nesse prazo (s):
+/// a rede cai, o cliente volta sem pedir aprovação de novo.
+pub const RECONNECT_GRACE: i64 = 10 * 60;
+
 /// Validade do pedido ao dono do host (ele decide pela notificação).
 pub const DECISION_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -67,7 +71,18 @@ pub async fn create(
         .hub
         .presence(r.host_device)
         .ok_or_else(|| Error::Conflict(format!("{} está offline", host.name)))?;
-    if !presence.available {
+    // O mesmo cliente voltando logo depois (reconexão): sem perguntar de novo, e
+    // mesmo com o host "ocupado" — ocupado talvez com a conexão que caiu.
+    let reconnecting: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sessions
+           WHERE client_device = $1 AND host_device = $2 AND created_at > $3)",
+    )
+    .bind(r.client_device)
+    .bind(r.host_device)
+    .bind(now() as i64 - RECONNECT_GRACE)
+    .fetch_one(&state.db)
+    .await?;
+    if !presence.available && !reconnecting {
         return Err(Error::Conflict(format!("{} não está aceitando conexões agora", host.name)));
     }
     let mut permissions = Permissions::VIEW;
@@ -79,7 +94,7 @@ pub async fn create(
     }
 
     let session_id = Uuid::new_v4();
-    if !perms.auto_accept {
+    if !perms.auto_accept && !reconnecting {
         let ask = ServerToDevice::ConnectRequest {
             request_id: session_id,
             from_user: user.username.clone(),

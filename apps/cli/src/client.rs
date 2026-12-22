@@ -3,7 +3,7 @@
 use std::{
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -15,7 +15,7 @@ use ponte_codec::EncodedFrame;
 use ponte_input::ReliableSender;
 use ponte_protocol::{
     DevicePubKey,
-    control::{Codec, ControlMsg, InputEvent, StreamConfig},
+    control::{Codec, ControlMsg, InputEvent, ReceiverStats, StreamConfig},
     media::MediaKind,
     ticket::SignedTicket,
 };
@@ -31,6 +31,13 @@ const PING_EVERY: Duration = Duration::from_millis(200);
 const FRAME_TIMEOUT: Duration = Duration::from_millis(40);
 /// Intervalo mínimo entre pedidos de keyframe (somado ao RTT).
 const KEYFRAME_RETRY: Duration = Duration::from_millis(30);
+/// Sem pacotes do host por esse tempo, a conexão caiu.
+const HOST_SILENT: Duration = Duration::from_secs(5);
+/// Por quanto tempo tentar reconectar antes de desistir.
+const RECONNECT_FOR: Duration = Duration::from_secs(60);
+
+/// Faz uma conexão nova (ticket novo, se for pelo servidor, e handshake).
+type Reconnect = Box<dyn FnMut() -> anyhow::Result<Session> + Send>;
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum CodecArg {
@@ -38,7 +45,7 @@ enum CodecArg {
     H264,
 }
 
-#[derive(clap::Args)]
+#[derive(Clone, clap::Args)]
 pub struct Args {
     /// Host: nome de um dispositivo da sua conta (com `ponte login`), ou IP /
     /// nome do Tailscale com porta opcional.
@@ -131,29 +138,19 @@ fn resolve_target(args: &Args, keypair: &ponte_crypto::Keypair) -> anyhow::Resul
     })
 }
 
-pub fn run(args: Args) -> anyhow::Result<()> {
-    let keypair = keys::device_keypair()?;
-    let target = resolve_target(&args, &keypair)?;
-    let codec = match args.codec {
-        CodecArg::Hevc => Codec::Hevc,
-        CodecArg::H264 => Codec::H264,
-    };
-    let config = StreamConfig {
-        codec,
-        width: 0,
-        height: 0,
-        fps: args.fps,
-        bitrate_kbps: args.bitrate,
-        fec_percent: args.fec,
-    };
-
+/// Handshake com o host, tentando cada endereço anunciado.
+fn establish(
+    target: &Target,
+    keypair: &ponte_crypto::Keypair,
+    config: StreamConfig,
+) -> anyhow::Result<Session> {
     let hello = ControlMsg::Connect { config, ticket: target.ticket.clone() };
     let mut last_err = None;
     let mut connected = None;
     for addr in &target.addrs {
         println!("Conectando a {} ({addr})…", target.label);
         let timeout = Duration::from_secs(if target.addrs.len() > 1 { 3 } else { 5 });
-        match Session::connect(*addr, &keypair, &target.host_key, hello.clone(), timeout) {
+        match Session::connect(*addr, keypair, &target.host_key, hello.clone(), timeout) {
             Ok(c) => {
                 connected = Some(c);
                 break;
@@ -173,11 +170,41 @@ pub fn run(args: Args) -> anyhow::Result<()> {
         (None, None) => bail!("{} não anunciou nenhum endereço", target.label),
     };
     let ControlMsg::StartStream(accepted) = reply else { bail!("resposta inesperada do host: {reply:?}") };
-    println!("Conectado. Esta máquina: {}", keypair.public());
     tracing::info!(?accepted, "stream aceito");
+    Ok(session)
+}
+
+pub fn run(args: Args) -> anyhow::Result<()> {
+    let keypair = keys::device_keypair()?;
+    let target = resolve_target(&args, &keypair)?;
+    let codec = match args.codec {
+        CodecArg::Hevc => Codec::Hevc,
+        CodecArg::H264 => Codec::H264,
+    };
+    let config = StreamConfig {
+        codec,
+        width: 0,
+        height: 0,
+        fps: args.fps,
+        bitrate_kbps: args.bitrate,
+        fec_percent: args.fec,
+    };
+
+    let session = establish(&target, &keypair, config)?;
+    println!("Conectado. Esta máquina: {}", keypair.public());
+    let stop = Arc::new(AtomicBool::new(false));
+    crate::tailnet::watch(session.peer().ip(), stop.clone());
+    let reconnect: Reconnect = {
+        let (args, secret) = (args.clone(), keypair.secret());
+        Box::new(move || {
+            let keypair = ponte_crypto::Keypair::from_secret(secret);
+            let target = resolve_target(&args, &keypair)?;
+            establish(&target, &keypair, config)
+        })
+    };
+    let session = Arc::new(RwLock::new(session));
 
     let (tx, rx) = crossbeam_channel::bounded::<EncodedFrame>(240);
-    let stop = Arc::new(AtomicBool::new(false));
     let reliable = Arc::new(Mutex::new(ReliableSender::new()));
     let (rumble_tx, rumble_rx) = crossbeam_channel::bounded::<(u8, u16, u16, u32)>(64);
     let net = {
@@ -185,7 +212,7 @@ pub fn run(args: Args) -> anyhow::Result<()> {
         let audio = !args.no_audio;
         std::thread::Builder::new()
             .name("ponte-net".into())
-            .spawn(move || network_loop(session, tx, stop, reliable, audio, rumble_tx))?
+            .spawn(move || network_loop(session, tx, stop, reliable, audio, rumble_tx, reconnect))?
     };
 
     let opts = WindowOptions {
@@ -202,7 +229,7 @@ pub fn run(args: Args) -> anyhow::Result<()> {
             }
             _ => reliable.lock().expect("mutex").push(event, Instant::now()),
         };
-        if let Err(e) = session.send_control(&msg) {
+        if let Err(e) = session.read().expect("sessão").send_control(&msg) {
             tracing::debug!(error = %e, "falha ao enviar input");
         }
     };
@@ -217,7 +244,8 @@ pub fn run(args: Args) -> anyhow::Result<()> {
     let result = run_window(&opts, codec, rx, on_input, Some(rumble_rx));
 
     stop.store(true, Ordering::Relaxed);
-    let _ = session.send_control(&ControlMsg::Bye { reason: "janela fechada".into() });
+    let _ =
+        session.read().expect("sessão").send_control(&ControlMsg::Bye { reason: "janela fechada".into() });
     match net.join() {
         Ok(Ok(mut summary)) => summary.print(),
         Ok(Err(e)) => tracing::error!(error = format!("{e:#}"), "rede"),
@@ -287,14 +315,45 @@ impl Summary {
     }
 }
 
+/// Tenta conectar de novo até conseguir, a janela fechar ou passar [`RECONNECT_FOR`].
+fn reconnect_loop(reconnect: &mut Reconnect, stop: &AtomicBool) -> anyhow::Result<Option<Session>> {
+    println!("Conexão perdida; reconectando…");
+    let started = Instant::now();
+    let mut last_err = None;
+    while started.elapsed() < RECONNECT_FOR {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let attempt = Instant::now();
+        match reconnect() {
+            Ok(session) => {
+                println!("Reconectado.");
+                return Ok(Some(session));
+            }
+            Err(e) => {
+                tracing::info!(error = format!("{e:#}"), "reconexão falhou");
+                last_err = Some(e);
+            }
+        }
+        // Uma tentativa por ~2 s (o handshake sozinho já espera alguns segundos).
+        std::thread::sleep(Duration::from_secs(2).saturating_sub(attempt.elapsed()));
+    }
+    match last_err {
+        Some(e) => Err(e.context("o host parou de responder e não deu para reconectar")),
+        None => bail!("o host parou de responder"),
+    }
+}
+
 fn network_loop(
-    session: Session,
+    shared: Arc<RwLock<Session>>,
     tx: Sender<EncodedFrame>,
     stop: Arc<AtomicBool>,
     reliable: Arc<Mutex<ReliableSender>>,
     audio: bool,
     rumble: Sender<(u8, u16, u16, u32)>,
+    mut reconnect: Reconnect,
 ) -> anyhow::Result<Summary> {
+    let mut session = shared.read().expect("sessão").clone();
     let mut player = audio
         .then(|| {
             ponte_audio::AudioPlayer::start().inspect_err(|e| tracing::warn!(error = %e, "sem áudio")).ok()
@@ -320,8 +379,17 @@ fn network_loop(
             session.send_control(&ControlMsg::Ping(ponte_telemetry::now_us()))?;
             last_ping = Instant::now();
         }
-        if last_seen.elapsed() > Duration::from_secs(5) {
-            bail!("o host parou de responder");
+        if last_seen.elapsed() > HOST_SILENT {
+            // Caiu (rede, host reiniciado…): conexão nova, mesma janela.
+            let Some(fresh) = reconnect_loop(&mut reconnect, &stop)? else { break };
+            *shared.write().expect("sessão") = fresh.clone();
+            session = fresh;
+            // O host novo começa os inputs do zero.
+            *reliable.lock().expect("mutex") = ReliableSender::new();
+            reassembler.reset();
+            clock = ClockSync::default(); // outro processo no host, outro relógio
+            (last_seen, last_request, last_ping) = (Instant::now(), None, Instant::now() - PING_EVERY);
+            continue;
         }
         if !got_video && started.elapsed() > Duration::from_secs(2) {
             println!(
@@ -431,6 +499,14 @@ fn network_loop(
                     "áudio"
                 );
             }
+            // O host usa isto para ajustar o bitrate (controle de congestionamento).
+            session.send_control(&ControlMsg::Stats(ReceiverStats {
+                frames_received: s.frames - summary.frames,
+                frames_lost: window_lost,
+                shards_recovered_by_fec: s.recovered - summary.recovered,
+                rtt_us: clock.last_rtt_us().unwrap_or(0).min(u32::MAX as u64) as u32,
+                decode_us_p50: 0,
+            }))?;
             (summary.frames, summary.lost, summary.recovered) = (s.frames, s.lost, s.recovered);
             (window, window_lost, window_requests) = (Instant::now(), 0, 0);
         }

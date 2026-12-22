@@ -395,6 +395,10 @@ async fn friends_and_connection_requests() {
     assert!(perms.contains(ponte_protocol::ticket::Permissions::AUDIO));
     assert!(matches!(next(&mut host_ws).await, ServerToDevice::SessionReady { .. }));
 
+    // Reconexão logo depois (a rede caiu): sai o ticket sem perguntar de novo.
+    let _: SessionGrant = s.post("/v1/sessions", Some(&bia.access_token), &req).await.unwrap();
+    assert!(matches!(next(&mut host_ws).await, ServerToDevice::SessionReady { .. }));
+
     // Com auto_accept, nem pergunta.
     let p = FriendPermissions { control: true, audio: true, auto_accept: true };
     let _: FriendPermissions =

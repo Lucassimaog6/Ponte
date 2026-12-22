@@ -12,6 +12,7 @@ mod client;
 mod host;
 mod keys;
 mod presence;
+mod tailnet;
 
 use clap::{Parser, Subcommand};
 

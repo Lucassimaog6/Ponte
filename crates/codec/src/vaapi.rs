@@ -63,6 +63,10 @@ pub struct VaapiEncoder {
     hw_frame: Frame,
     packet: Packet,
     force_keyframe: bool,
+    /// Fração do bitrate (controle de congestionamento).
+    scale: f32,
+    /// O bitrate mudou: o encoder é reaberto no próximo frame.
+    rate_changed: bool,
 }
 
 impl VaapiEncoder {
@@ -79,6 +83,8 @@ impl VaapiEncoder {
             hw_frame: Frame::alloc()?,
             packet: Packet::alloc()?,
             force_keyframe: true,
+            scale: 1.0,
+            rate_changed: false,
         })
     }
 
@@ -113,10 +119,13 @@ impl VaapiEncoder {
                 (FilterGraph::new(&src_args, &spec, &self.device, Some(&frames))?, Some(frames))
             }
         };
-        let kbps = match self.config.bitrate_kbps {
-            0 => crate::auto_bitrate_kbps(out_w, out_h, self.config.fps),
-            k => k,
-        };
+        let kbps = crate::scaled_kbps(
+            match self.config.bitrate_kbps {
+                0 => crate::auto_bitrate_kbps(out_w, out_h, self.config.fps),
+                k => k,
+            },
+            self.scale,
+        );
         let enc = unsafe { self.open_encoder(&graph, out_w, out_h, kbps)? };
         tracing::info!(
             ?format,
@@ -311,7 +320,9 @@ impl Encoder for VaapiEncoder {
             FrameData::DmaBuf(d) => Input::DmaBuf(d.modifier),
         };
         let key = PipelineKey { format: frame.format, width: frame.width, height: frame.height, input };
-        if self.pipeline.as_ref().is_none_or(|p| p.key != key) {
+        // O VAAPI do FFmpeg não muda o bitrate com o encoder aberto: remonta
+        // (alguns ms, e o próximo frame sai como keyframe).
+        if std::mem::take(&mut self.rate_changed) || self.pipeline.as_ref().is_none_or(|p| p.key != key) {
             self.pipeline = None; // libera o pipeline antigo antes de montar o novo
             self.pipeline = Some(self.build_pipeline(key)?);
             self.force_keyframe = true;
@@ -358,6 +369,14 @@ impl Encoder for VaapiEncoder {
 
     fn request_keyframe(&mut self) {
         self.force_keyframe = true;
+    }
+
+    fn set_bitrate_scale(&mut self, scale: f32) {
+        let scale = scale.clamp(crate::MIN_BITRATE_SCALE, 1.0);
+        if scale != self.scale {
+            self.scale = scale;
+            self.rate_changed = self.pipeline.is_some();
+        }
     }
 
     fn config(&self) -> &StreamConfig {

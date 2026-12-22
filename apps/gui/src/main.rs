@@ -17,7 +17,7 @@ use gtk::{gio, glib};
 use ponte_client::Account;
 use ponte_protocol::api::{DeviceInfo, Friend, FriendPermissions, FriendStatus};
 
-use crate::processes::{HostEvent, HostProcess};
+use crate::processes::{ConnectEvent, HostEvent, HostProcess};
 
 const APP_ID: &str = "io.github.lucassimaog6.Ponte";
 
@@ -75,6 +75,10 @@ struct Ui {
     devices_rows: Rows,
     /// Última lista mostrada (evita redesenhar sem mudança).
     devices_shown: RefCell<Vec<(uuid::Uuid, bool, bool)>>,
+    /// Última lista recebida, para redesenhar quando a sessão muda de estado.
+    devices_list: RefCell<(Vec<DeviceInfo>, uuid::Uuid)>,
+    /// Janela de stream aberta por aqui: (PC, estado para mostrar no botão).
+    session: RefCell<Option<(uuid::Uuid, String)>>,
     requests_group: adw::PreferencesGroup,
     requests_rows: Rows,
     friends_group: adw::PreferencesGroup,
@@ -112,6 +116,8 @@ impl Ui {
             devices_group: adw::PreferencesGroup::builder().title("PCs").build(),
             devices_rows: Rows::default(),
             devices_shown: RefCell::new(Vec::new()),
+            devices_list: RefCell::new((Vec::new(), uuid::Uuid::nil())),
+            session: RefCell::new(None),
             requests_group: adw::PreferencesGroup::builder()
                 .title("Pedidos de amizade")
                 .visible(false)
@@ -472,7 +478,13 @@ impl Ui {
             return;
         }
         *self.devices_shown.borrow_mut() = summary;
+        *self.devices_list.borrow_mut() = (list, me);
+        self.render_devices();
+    }
 
+    fn render_devices(self: &Rc<Self>) {
+        let (list, me) = self.devices_list.borrow().clone();
+        let session = self.session.borrow().clone();
         let rows = list
             .into_iter()
             .map(|d| {
@@ -495,21 +507,31 @@ impl Ui {
                 if d.id == me {
                     row.set_subtitle(&format!("este PC · {status}"));
                 } else {
-                    let button = gtk::Button::builder()
-                        .label("Conectar")
-                        .valign(gtk::Align::Center)
-                        .sensitive(d.online && d.available)
-                        .build();
-                    button.add_css_class("suggested-action");
+                    let button = gtk::Button::builder().valign(gtk::Align::Center).build();
+                    match &session {
+                        // Esta é a sessão aberta: o botão mostra o estado.
+                        Some((id, state)) if *id == d.id => {
+                            button.set_label(state);
+                            button.set_sensitive(false);
+                        }
+                        // Uma janela de stream por vez.
+                        Some(_) => {
+                            button.set_label("Conectar");
+                            button.set_sensitive(false);
+                        }
+                        None => {
+                            button.set_label("Conectar");
+                            button.set_sensitive(d.online && d.available);
+                            button.add_css_class("suggested-action");
+                        }
+                    }
                     let target = if d.mine { d.name.clone() } else { format!("{}/{}", d.owner, d.name) };
                     let ui = Rc::downgrade(self);
-                    let (mine, owner) = (d.mine, d.owner.clone());
+                    let id = d.id;
                     button.connect_clicked(move |_| {
+                        tracing::info!(target, "conectar");
                         if let Some(ui) = ui.upgrade() {
-                            if !mine {
-                                ui.toast(&format!("pedindo para {owner} aceitar…"));
-                            }
-                            ui.connect(target.clone());
+                            ui.connect(id, target.clone());
                         }
                     });
                     row.add_suffix(&button);
@@ -520,18 +542,59 @@ impl Ui {
         self.devices_rows.replace(&self.devices_group, rows);
     }
 
-    fn connect(self: &Rc<Self>, target: String) {
-        let ui = self.clone();
-        glib::spawn_future_local(async move {
-            let t = target.clone();
-            match gio::spawn_blocking(move || processes::run_connect(&t)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => ui.toast(&format!("{target}: {e:#}")),
-                Err(_) => ui.toast("erro interno"),
+    fn connect(self: &Rc<Self>, device: uuid::Uuid, target: String) {
+        if self.session.borrow().is_some() {
+            return;
+        }
+        // Token do Wayland para a janela do stream abrir na frente desta.
+        let activation = WidgetExt::display(&self.window)
+            .app_launch_context()
+            .startup_notify_id(None::<&gio::AppInfo>, &[])
+            .map(|t| t.to_string());
+        let events = match processes::spawn_connect(&target, activation) {
+            Ok(events) => events,
+            Err(e) => {
+                self.toast(&format!("{e:#}"));
+                return;
             }
-            ui.devices_shown.borrow_mut().clear();
-            ui.refresh_devices();
+        };
+        self.set_session(Some((device, "Abrindo…".into())));
+        let ui = Rc::downgrade(self);
+        glib::spawn_future_local(async move {
+            while let Ok(event) = events.recv().await {
+                let Some(ui) = ui.upgrade() else { return };
+                match event {
+                    ConnectEvent::Line(line) => {
+                        if line.starts_with("Caminho até o host: relay") {
+                            ui.toast(
+                                "A conexão está passando por um relay do Tailscale: mais latência. \
+                                 Costuma virar direta em alguns segundos.",
+                            );
+                        }
+                        let Some(state) = processes::connect_status(&line) else { continue };
+                        // Durante a reconexão, as tentativas não trocam o "Reconectando…".
+                        let reconnecting =
+                            ui.session.borrow().as_ref().is_some_and(|(_, s)| s == processes::RECONNECTING);
+                        if !(reconnecting && state == "Conectando…") {
+                            ui.set_session(Some((device, state)));
+                        }
+                    }
+                    ConnectEvent::Exited(result) => {
+                        ui.set_session(None);
+                        if let Err(e) = result {
+                            ui.toast(&format!("{target}: {e}"));
+                        }
+                        ui.devices_shown.borrow_mut().clear();
+                        ui.refresh_devices();
+                    }
+                }
+            }
         });
+    }
+
+    fn set_session(self: &Rc<Self>, session: Option<(uuid::Uuid, String)>) {
+        *self.session.borrow_mut() = session;
+        self.render_devices();
     }
 
     // ---------- compartilhar ----------

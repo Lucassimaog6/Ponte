@@ -3,6 +3,7 @@
 //! recuperação de perdas por keyframe sob demanda.
 
 pub mod fec;
+pub mod rate;
 pub mod session;
 
 use std::net::SocketAddr;
@@ -10,6 +11,7 @@ use std::net::SocketAddr;
 use ponte_protocol::media::{MAX_DATAGRAM, MediaHeader};
 
 pub use fec::{OutgoingFrame, Output, Reassembler, ReassemblyStats, ReceivedFrame, shard_frame};
+pub use rate::RateController;
 pub use session::{Accepted, Incoming, Listener, RecvBuf, Session};
 
 /// Bytes de frame por shard: o que sobra do datagrama depois da cifra e do cabeçalho.

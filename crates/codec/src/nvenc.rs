@@ -37,6 +37,10 @@ pub struct NvencEncoder {
     packet: Packet,
     force_keyframe: bool,
     warned_scale: bool,
+    /// Fração do bitrate (controle de congestionamento).
+    scale: f32,
+    /// Bitrate cheio da sessão aberta (kbps), base de `scale`.
+    full_kbps: u32,
 }
 
 impl NvencEncoder {
@@ -48,7 +52,15 @@ impl NvencEncoder {
         if unsafe { sys::avcodec_find_encoder_by_name(name.as_ptr()) }.is_null() {
             return Err(CodecError::Unsupported(config.codec));
         }
-        Ok(Self { config, ctx: None, packet: Packet::alloc()?, force_keyframe: true, warned_scale: false })
+        Ok(Self {
+            config,
+            ctx: None,
+            packet: Packet::alloc()?,
+            force_keyframe: true,
+            warned_scale: false,
+            scale: 1.0,
+            full_kbps: 0,
+        })
     }
 
     fn open(&mut self, key: Key) -> Result<CodecCtx, CodecError> {
@@ -57,10 +69,11 @@ impl NvencEncoder {
             tracing::warn!("NVENC ainda não redimensiona; usando a resolução da fonte {w}x{h}");
             self.warned_scale = true;
         }
-        let kbps = match self.config.bitrate_kbps {
+        self.full_kbps = match self.config.bitrate_kbps {
             0 => crate::auto_bitrate_kbps(w, h, self.config.fps),
             k => k,
         };
+        let kbps = crate::scaled_kbps(self.full_kbps, self.scale);
         let name = cstr(encoder_name(self.config.codec));
         unsafe {
             let codec = sys::avcodec_find_encoder_by_name(name.as_ptr());
@@ -148,6 +161,22 @@ impl Encoder for NvencEncoder {
 
     fn request_keyframe(&mut self) {
         self.force_keyframe = true;
+    }
+
+    fn set_bitrate_scale(&mut self, scale: f32) {
+        self.scale = scale.clamp(crate::MIN_BITRATE_SCALE, 1.0);
+        // O NVENC aceita bitrate novo com o encoder aberto: o FFmpeg compara
+        // estes campos a cada frame e reconfigura sem keyframe.
+        if let Some((_, ctx)) = &self.ctx {
+            let bps = crate::scaled_kbps(self.full_kbps, self.scale) as i64 * 1000;
+            let fps = self.config.fps.max(1) as i64;
+            unsafe {
+                let c = &mut *ctx.0;
+                c.bit_rate = bps;
+                c.rc_max_rate = bps;
+                c.rc_buffer_size = (bps / fps) as i32;
+            }
+        }
     }
 
     fn config(&self) -> &StreamConfig {

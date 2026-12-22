@@ -232,6 +232,14 @@ impl Reassembler {
         self.stats
     }
 
+    /// Nova conexão com o host (a numeração dos frames recomeça): descarta o
+    /// que estava pela metade e espera um keyframe. As estatísticas continuam.
+    pub fn reset(&mut self) {
+        self.pending.clear();
+        self.next = None;
+        self.need_keyframe = true;
+    }
+
     /// Esperando keyframe (no início ou depois de perda): hora de pedir um ao host.
     pub fn needs_keyframe(&self) -> bool {
         self.need_keyframe

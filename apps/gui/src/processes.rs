@@ -6,7 +6,7 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 
 /// O binário `ponte`: ao lado do `ponte-gui` (mesma instalação) ou no PATH.
 fn ponte_bin() -> PathBuf {
@@ -22,31 +22,76 @@ fn error_line(lines: &[String]) -> Option<String> {
     lines.iter().rev().find_map(|l| l.strip_prefix("Error: ").map(str::to_owned))
 }
 
-/// Abre a janela do stream e espera ela fechar.
-pub fn run_connect(target: &str) -> anyhow::Result<()> {
-    let mut child = Command::new(ponte_bin())
-        .args(["connect", target])
+/// Onde fica o log do último `ponte connect` aberto pela janela.
+pub fn connect_log_path() -> PathBuf {
+    std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+        .unwrap_or_else(std::env::temp_dir)
+        .join("ponte/connect.log")
+}
+
+pub enum ConnectEvent {
+    /// Linha de status do `ponte connect` (stdout).
+    Line(String),
+    /// Janela fechada; com a mensagem de erro, se foi erro.
+    Exited(Result<(), String>),
+}
+
+/// Abre a janela do stream. `activation` é o token xdg-activation do Wayland:
+/// sem ele o KWin abre a janela nova atrás da do Ponte (e parece que nada aconteceu).
+pub fn spawn_connect(
+    target: &str,
+    activation: Option<String>,
+) -> anyhow::Result<async_channel::Receiver<ConnectEvent>> {
+    let log_path = connect_log_path();
+    if let Some(dir) = log_path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut log = std::fs::File::create(&log_path).ok();
+    let mut cmd = Command::new(ponte_bin());
+    cmd.args(["connect", target])
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .env("NO_COLOR", "1")
-        .spawn()
-        .context("não achei o comando `ponte` (instale o ponte-cli)")?;
-    // Guarda só o fim do log: a sessão pode durar horas.
-    let mut tail: Vec<String> = Vec::new();
-    if let Some(err) = child.stderr.take() {
-        for line in BufReader::new(err).lines().map_while(Result::ok) {
+        .env("NO_COLOR", "1");
+    if let Some(token) = activation {
+        cmd.env("XDG_ACTIVATION_TOKEN", token);
+    }
+    let mut child = cmd.spawn().context("não achei o comando `ponte` (instale o ponte-cli)")?;
+    tracing::info!(target, pid = child.id(), log = %log_path.display(), "ponte connect");
+    let (tx, rx) = async_channel::unbounded();
+    let stdout = child.stdout.take().expect("stdout");
+    let stderr = child.stderr.take().expect("stderr");
+    let out_tx = tx.clone();
+    let out = std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let _ = out_tx.send_blocking(ConnectEvent::Line(line));
+        }
+    });
+    std::thread::spawn(move || {
+        use std::io::Write;
+        // Guarda só o fim na memória (a sessão pode durar horas); o log inteiro vai para o arquivo.
+        let mut tail: Vec<String> = Vec::new();
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if let Some(f) = log.as_mut() {
+                let _ = writeln!(f, "{line}");
+            }
+            eprintln!("[ponte connect] {line}");
             tail.push(line);
             if tail.len() > 20 {
                 tail.remove(0);
             }
         }
-    }
-    let status = child.wait()?;
-    if !status.success() {
-        bail!("{}", error_line(&tail).unwrap_or_else(|| format!("terminou com {status}")));
-    }
-    Ok(())
+        let _ = out.join();
+        let result = match child.wait() {
+            Ok(status) if status.success() => Ok(()),
+            Ok(status) => Err(error_line(&tail).unwrap_or_else(|| format!("terminou com {status}"))),
+            Err(e) => Err(e.to_string()),
+        };
+        let _ = tx.send_blocking(ConnectEvent::Exited(result));
+    });
+    Ok(rx)
 }
 
 pub enum HostEvent {
@@ -110,6 +155,25 @@ impl Drop for HostProcess {
     }
 }
 
+/// Estado para o botão do PC, a partir de uma linha do `ponte connect`.
+pub const RECONNECTING: &str = "Reconectando…";
+
+pub fn connect_status(line: &str) -> Option<String> {
+    if line.starts_with("Pedindo para") {
+        Some("Aguardando aprovação…".into())
+    } else if line.starts_with("Conectando a") {
+        Some("Conectando…".into())
+    } else if line.starts_with("Conectado") || line.starts_with("Reconectado") {
+        Some("Conectado".into())
+    } else if let Some(path) = line.strip_prefix("Caminho até o host: ") {
+        Some(if path.starts_with("direto") { "Conectado · direto" } else { "Conectado · relay" }.into())
+    } else if line.starts_with("Conexão perdida") {
+        Some(RECONNECTING.into())
+    } else {
+        None
+    }
+}
+
 /// Resume uma linha do `ponte host` para o subtítulo do switch.
 pub fn host_status(line: &str) -> String {
     if line.starts_with("Online no servidor") {
@@ -164,6 +228,18 @@ mod tests {
         let lines = vec!["log".to_owned(), "Error: pc-x está offline".to_owned()];
         assert_eq!(error_line(&lines).as_deref(), Some("pc-x está offline"));
         assert_eq!(error_line(&["ok".to_owned()]), None);
+        assert_eq!(
+            connect_status("Pedindo para ana aceitar a conexão…").as_deref(),
+            Some("Aguardando aprovação…")
+        );
+        assert_eq!(connect_status("Conectado. Esta máquina: x").as_deref(), Some("Conectado"));
+        assert_eq!(connect_status("outra coisa"), None);
+        assert_eq!(connect_status("Conexão perdida; reconectando…").as_deref(), Some(RECONNECTING));
+        assert_eq!(connect_status("Reconectado.").as_deref(), Some("Conectado"));
+        assert_eq!(
+            connect_status("Caminho até o host: relay DERP \"sao\" (mais latência)").as_deref(),
+            Some("Conectado · relay")
+        );
         assert_eq!(host_status("Online no servidor como a/b (x)."), "Online, aceitando conexões");
     }
 }
